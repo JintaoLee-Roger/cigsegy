@@ -43,16 +43,17 @@ struct MetaInfo {
   int dformat = 0;
 
   size_t start_time = 0;
-  size_t start_iline = 0;
-  size_t end_iline = 0;
-  size_t start_xline = 0;
-  size_t end_xline = 0;
-  size_t start_offset = 0;
-  size_t end_offset = 0;
+  int64_t start_iline = 0; // line numbers can be negative
+  int64_t end_iline = 0;
+  int64_t start_xline = 0;
+  int64_t end_xline = 0;
+  int64_t start_offset = 0;
+  int64_t end_offset = 0;
 
   int trace_sorting_code = 0;
   size_t esize = 4;
   float fillNoValue = 0;
+  size_t trace_start = kTraceHeaderStart; // after the extended textual headers
 };
 
 class SegyBase {
@@ -70,6 +71,24 @@ public:
     }
     if (m_src.is_mapped()) {
       m_src.unmap();
+    }
+    m_data_ptr = nullptr;
+  }
+
+  // Everything that reads headers or traces from Python goes through this
+  void check_trace(size_t n, size_t loc = 1) const {
+    check_open();
+    if (n >= m_meta.ntrace) {
+      throw std::out_of_range("Index out of bound. Index: " +
+                              std::to_string(n));
+    }
+    if (loc < 1 || loc > kTraceHeaderSize - 1) {
+      throw std::out_of_range("Location out of bound: " + std::to_string(loc));
+    }
+  }
+  void check_open() const {
+    if (m_data_ptr == nullptr) {
+      throw std::runtime_error("The SEG-Y file is closed");
     }
   }
 
@@ -114,10 +133,13 @@ public:
   void get_trace_keys(int32_t *dst, const std::vector<size_t> &keys,
                       const std::vector<size_t> &length, size_t beg,
                       size_t end);
+  void get_trace_keys(int32_t *dst, const std::vector<size_t> &keys,
+                      const std::vector<size_t> &length, const int32_t *indices,
+                      size_t n);
 
   void itrace(float *data, size_t n);
   void collect(float *data, size_t beg, size_t end, size_t tbeg, size_t tend);
-  void collect(float *data, const int32_t *index, size_t n, size_t tbeg,
+  void collect(float *data, const int32_t *indices, size_t n, size_t tbeg,
                size_t tend);
 
   // W mode
@@ -149,7 +171,7 @@ public:
   void write_itrace(const float *data, size_t n);
   void write_traces(const float *data, size_t beg, size_t end, size_t tbeg,
                     size_t tend);
-  void write_traces(const float *data, const int32_t *index, size_t n,
+  void write_traces(const float *data, const int32_t *indices, size_t n,
                     size_t tbeg, size_t tend);
 
 protected:
@@ -166,7 +188,7 @@ protected:
     return m_data_ptr + kTextualHeaderSize;
   }
   inline const char *trheader(size_t n) const {
-    return m_data_ptr + kTraceHeaderStart + n * m_meta.tracesize;
+    return m_data_ptr + m_meta.trace_start + n * m_meta.tracesize;
   }
   inline const char *trDataStart(size_t n, size_t tbeg = 0) const {
     return trheader(n) + kTraceHeaderSize + tbeg * m_meta.esize;
@@ -174,7 +196,7 @@ protected:
 
   inline char *bwheader() { return m_sink.data() + kTextualHeaderSize; }
   inline char *twheader(size_t n) {
-    return m_sink.data() + kTraceHeaderStart + n * m_meta.tracesize;
+    return m_sink.data() + m_meta.trace_start + n * m_meta.tracesize;
   }
   inline char *twDataStart(size_t n, size_t tbeg = 0) {
     return twheader(n) + kTraceHeaderSize + tbeg * m_meta.esize;
@@ -220,7 +242,6 @@ inline void SegyBase::setSteps(int istep, int xstep, int ostep) {
 
 inline std::string SegyBase::textual_header(char coding) {
   const char *src = m_data_ptr;
-  char out[kTextualHeaderSize + kTextualRows];
   bool isEBCDIC = true;
   if (coding == 'a') {
     isEBCDIC = false;
@@ -229,21 +250,19 @@ inline std::string SegyBase::textual_header(char coding) {
   } else {
     throw std::invalid_argument("Only support 'a' and 'u'");
   }
-  for (size_t iRow = 0; iRow < kTextualRows; iRow++) {
-    size_t offset = iRow * kTextualColumns;
-    for (size_t iCol = 0; iCol < kTextualColumns; iCol++) {
-      if (isEBCDIC) {
-        out[iCol + offset + iRow] = getASCIIfromEBCDIC(src[iCol + offset]);
-      } else {
-        out[iCol + offset + iRow] = src[iCol + offset];
-      }
-    }
-    if (iRow < kTextualRows - 1) {
-      out[(iRow + 1) * (kTextualColumns + 1) - 1] = '\n';
-    }
-  }
 
-  return std::string(out);
+  std::string out;
+  out.reserve(kTextualHeaderSize + kTextualRows);
+  for (size_t i = 0; i < kTextualHeaderSize; i++) {
+    if (i > 0 && i % kTextualColumns == 0) {
+      out += '\n';
+    }
+    char c = isEBCDIC ? getASCIIfromEBCDIC(src[i]) : src[i];
+    // anything that is not ASCII text cannot be decoded in Python
+    bool text = (c >= 32 && c < 127) || c == '\n' || c == '\r' || c == '\t';
+    out += text ? c : ' ';
+  }
+  return out;
 }
 
 inline int16_t SegyBase::bkeyi2(size_t loc) {
@@ -275,15 +294,15 @@ inline void SegyBase::get_trace_keys(int32_t *dst,
 
   int step = cal_progress_steps(end - beg, show_progress_, 10000, 50);
   for (size_t i = beg; i < end; i++) {
-    g_check_signals_callback();
-    if (step && (i-beg) % step == 0) {
-      g_progress_callback(i-beg, end-beg);
+    check_signals_periodically(i - beg);
+    if (step && (i - beg) % step == 0) {
+      g_progress_callback(i - beg, end - beg);
     }
     for (size_t j = 0; j < keys.size(); j++) {
       if (length[j] == 4) {
         *dst = keyi4(i, keys[j]);
       } else if (length[j] == 2) {
-        *dst = (int)keyi2(i, keys[j]);
+        *dst = (int32_t)keyi2(i, keys[j]);
       } else {
         throw std::runtime_error(
             "only spport int32 and int16 type, but got length: " +
@@ -293,7 +312,40 @@ inline void SegyBase::get_trace_keys(int32_t *dst,
     }
   }
   if (step) {
-    g_progress_callback(-1, end-beg);
+    g_progress_callback(-1, end - beg);
+  }
+}
+
+inline void SegyBase::get_trace_keys(int32_t *dst,
+                                     const std::vector<size_t> &keys,
+                                     const std::vector<size_t> &length,
+                                     const int32_t *indices, size_t n) {
+  int step = cal_progress_steps(n, show_progress_, 10000, 50);
+  for (size_t i = 0; i < n; i++) {
+    check_signals_periodically(i);
+    if (step && i % step == 0) {
+      g_progress_callback(i, n);
+    }
+    if (indices[i] >= static_cast<int32_t>(m_meta.ntrace) || indices[i] < 0) {
+      throw std::runtime_error("Index out of bound: " +
+                               std::to_string(indices[i]));
+    }
+
+    for (size_t j = 0; j < keys.size(); j++) {
+      if (length[j] == 4) {
+        *dst = keyi4(indices[i], keys[j]);
+      } else if (length[j] == 2) {
+        *dst = (int32_t)keyi2(indices[i], keys[j]);
+      } else {
+        throw std::runtime_error(
+            "only spport int32 and int16 type, but got length: " +
+            std::to_string(length[j]));
+      }
+      dst++;
+    }
+  }
+  if (step) {
+    g_progress_callback(-1, n);
   }
 }
 
@@ -306,36 +358,36 @@ inline void SegyBase::collect(float *data, size_t beg, size_t end, size_t tbeg,
   size_t nt = tend - tbeg;
   int step = cal_progress_steps(end - beg, show_progress_, 10000, 50);
   for (size_t i = beg; i < end; i++) {
-    g_check_signals_callback();
-    if (step && (i-beg) % step == 0) {
-      g_progress_callback(i-beg, end-beg);
+    check_signals_periodically(i - beg);
+    if (step && (i - beg) % step == 0) {
+      g_progress_callback(i - beg, end - beg);
     }
     m_readfunc(data, trDataStart(i, tbeg), nt);
     data += nt;
   }
   if (step) {
-    g_progress_callback(-1, end-beg);
+    g_progress_callback(-1, end - beg);
   }
 }
 
-inline void SegyBase::collect(float *data, const int32_t *index, size_t n,
+inline void SegyBase::collect(float *data, const int32_t *indices, size_t n,
                               size_t tbeg, size_t tend) {
   size_t nt = tend - tbeg;
   int step = cal_progress_steps(n, show_progress_, 10000, 50);
   for (size_t i = 0; i < n; i++) {
-    g_check_signals_callback();
+    check_signals_periodically(i);
     if (step && i % step == 0) {
       g_progress_callback(i, n);
     }
     // TODO: remove this?
-    if (index[i] >= static_cast<int32_t>(m_meta.ntrace)) {
+    if (indices[i] >= static_cast<int32_t>(m_meta.ntrace)) {
       throw std::runtime_error("Index out of bound. Index: " +
-                               std::to_string(index[i]));
+                               std::to_string(indices[i]));
     }
-    if (index[i] < 0) {
+    if (indices[i] < 0) {
       std::fill(data, data + nt, m_meta.fillNoValue);
     } else {
-      m_readfunc(data, trDataStart(index[i], tbeg), nt);
+      m_readfunc(data, trDataStart(indices[i], tbeg), nt);
     }
     data += nt;
   }
@@ -348,30 +400,41 @@ inline void SegyBase::collect(float *data, const int32_t *index, size_t n,
 /**************** For write mode  *********************/
 /******************************************************/
 
-inline void check_write(bool w){
+inline void check_write(bool w) {
   if (!w) {
-    throw std::runtime_error("You set write=false, so you can't access write functions.");
+    throw std::runtime_error(
+        "You set write=false, so you can't access write functions.");
   }
 }
 
 inline void SegyBase::set_bkeyi2(size_t loc, int16_t val) {
   check_write(m_w);
+  check_open();
+  if (loc < 1 || loc + 1 > kBinaryHeaderSize) {
+    throw std::out_of_range("Location out of bound: " + std::to_string(loc));
+  }
   *reinterpret_cast<int16_t *>(bwheader() + loc - 1) =
       swap_endian<int16_t>(val);
 }
 inline void SegyBase::set_bkeyi4(size_t loc, int32_t val) {
   check_write(m_w);
+  check_open();
+  if (loc < 1 || loc + 3 > kBinaryHeaderSize) {
+    throw std::out_of_range("Location out of bound: " + std::to_string(loc));
+  }
   *reinterpret_cast<int32_t *>(bwheader() + loc - 1) =
       swap_endian<int32_t>(val);
 }
 
 inline void SegyBase::set_keyi2(size_t n, size_t loc, int16_t val) {
   check_write(m_w);
+  check_trace(n, loc);
   *reinterpret_cast<int16_t *>(twheader(n) + loc - 1) =
       swap_endian<int16_t>(val);
 }
 inline void SegyBase::set_keyi4(size_t n, size_t loc, int32_t val) {
   check_write(m_w);
+  check_trace(n, loc);
   *reinterpret_cast<int32_t *>(twheader(n) + loc - 1) =
       swap_endian<int32_t>(val);
 }
@@ -385,37 +448,38 @@ inline void SegyBase::write_traces(const float *data, size_t beg, size_t end,
                                    size_t tbeg, size_t tend) {
   check_write(m_w);
   size_t n = end - beg;
+  size_t len = tend - tbeg;
   int step = cal_progress_steps(n, show_progress_, 10000, 50);
   for (size_t i = beg; i < end; i++) {
-    g_check_signals_callback();
-    if (step && (i-beg) % step == 0) {
-      g_progress_callback(i-beg, n);
+    check_signals_periodically(i - beg);
+    if (step && (i - beg) % step == 0) {
+      g_progress_callback(i - beg, n);
     }
-    m_wfunc(twDataStart(i, tbeg), data + (uint64_t)(i - beg) * n, n);
+    m_wfunc(twDataStart(i, tbeg), data + (uint64_t)(i - beg) * len, len);
   }
   if (step) {
     g_progress_callback(-1, n);
   }
 }
 
-inline void SegyBase::write_traces(const float *data, const int32_t *index,
+inline void SegyBase::write_traces(const float *data, const int32_t *indices,
                                    size_t n, size_t tbeg, size_t tend) {
   check_write(m_w);
   size_t len = tend - tbeg;
   int step = cal_progress_steps(n, show_progress_, 10000, 50);
   for (size_t i = 0; i < n; i++) {
-    g_check_signals_callback();
+    check_signals_periodically(i);
     if (step && i % step == 0) {
       g_progress_callback(i, n);
     }
-    if (index[i] >= static_cast<int32_t>(m_meta.ntrace)) {
-      throw std::runtime_error("Index out of bound." +
-                               std::to_string(index[i]));
+    if (indices[i] >= static_cast<int32_t>(m_meta.ntrace)) {
+      throw std::runtime_error("Index out of bound: " +
+                               std::to_string(indices[i]));
     }
-    if (index[i] < 0) {
+    if (indices[i] < 0) {
       continue;
     }
-    m_wfunc(twDataStart(index[i], tbeg), data + i * (uint64_t)len, len);
+    m_wfunc(twDataStart(indices[i], tbeg), data + i * (uint64_t)len, len);
   }
   if (step) {
     g_progress_callback(-1, n);

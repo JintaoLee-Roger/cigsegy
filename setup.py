@@ -3,22 +3,17 @@
 # University of Science and Technology of China (USTC).
 # All rights reserved.
 
-import os, sys
-import subprocess
+import sys
 from pathlib import Path
 from setuptools import setup, find_packages
 from distutils.ccompiler import get_default_compiler
 
-
-def install_package(package):
-    subprocess.check_call([sys.executable, "-m", "pip", "install", package])
-
-
 try:
     from pybind11.setup_helpers import Pybind11Extension, build_ext
 except ImportError:
-    install_package("pybind11")
-    from pybind11.setup_helpers import Pybind11Extension, build_ext
+    raise RuntimeError(
+        "pybind11 is required to build cigsegy. Install build dependencies first."
+    )
 
 cwd = Path(__file__).resolve().parent
 
@@ -33,8 +28,10 @@ if not version:
 
 if get_default_compiler() == 'msvc':
     extra_compile_args = ['/wd4244', '/wd4996', '/wd4819']
+    extra_link_args = []
 else:
-    extra_compile_args = ["-std=c++14", "-O3", "-undefined dynamic_lookup"]
+    extra_compile_args = ["-std=c++14", "-O3"]
+    extra_link_args = ["-undefined", "dynamic_lookup"] if sys.platform == "darwin" else []
 
 extra_compile_args += ["-DUSE_PYBIND11"]
 
@@ -44,8 +41,10 @@ ext_modules = [
         [
             "cigsegy/cpp/segywrap.cpp",
             "cigsegy/cpp/segyrw.cpp",
+            "cigsegy/cpp/segywriter.cpp",
         ],
         extra_compile_args=extra_compile_args,
+        extra_link_args=extra_link_args,
     ),
 ]
 
@@ -58,14 +57,32 @@ setup(
     url='https://github.com/JintaoLee-Roger/cigsegy',
     license='MIT',
     install_requires=['numpy', 'tqdm'],
-    python_requires=">=3.6",
-    setup_requires=['pybind11'],
+    python_requires=">=3.9",
+    classifiers=[
+        "Programming Language :: Python :: 3 :: Only",
+        "Programming Language :: Python :: 3.9",
+        "Programming Language :: Python :: 3.10",
+        "Programming Language :: Python :: 3.11",
+        "Programming Language :: Python :: 3.12",
+        "Programming Language :: Python :: 3.13",
+        "Programming Language :: Python :: 3.14",
+        "Programming Language :: C++",
+        "Operating System :: Microsoft :: Windows",
+        "Operating System :: POSIX :: Linux",
+        "Operating System :: MacOS",
+        "License :: OSI Approved :: MIT License",
+    ],
     ext_modules=ext_modules,
     cmdclass={"build_ext": build_ext},
+    entry_points={
+        "console_scripts": [
+            "cigsegy=cigsegy.cli:main",
+        ],
+    },
     packages=find_packages(exclude=['docs', 'python', 'tools', 'tests']),
     include_package_data=True,
     package_data={
-        "cigse": ["*.pyi"],
-        "cigse.cpp": ["*.pyi"],
+        "cigsegy": ["*.pyi"],
+        "cigsegy.cpp": ["*.pyi"],
     },
 )

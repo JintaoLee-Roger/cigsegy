@@ -5,32 +5,178 @@
 ** All rights reserved.
 *********************************************************************/
 
-// #include "segyc.hpp"
-#include "pybind11/cast.h"
-#include "pybind11/detail/common.h"
 #include "segyrw.h"
+#include "segywriter.h"
 #include "utils.hpp"
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <mutex>
 
 namespace py = pybind11;
 using npfloat = py::array_t<float, py::array::c_style | py::array::forcecast>;
 using npint32 = py::array_t<int32_t, py::array::c_style | py::array::forcecast>;
+using npint64 = py::array_t<int64_t, py::array::c_style | py::array::forcecast>;
 using npuchar = py::array_t<uchar, py::array::c_style | py::array::forcecast>;
 
 namespace segy {
 
-void checkSignals() {
-    if (PyErr_CheckSignals() != 0) {
-        throw py::error_already_set();
-    }
+/************ static functions ***********/
+
+static void checkSignals() {
+  py::gil_scoped_acquire acquire;
+  if (PyErr_CheckSignals() != 0) {
+    throw py::error_already_set();
+  }
 }
 
+// convert 1D list[int] or np.ndarray[int] to std::vector<size_t>
+static std::vector<size_t> convert_to_vector(const py::object &obj) {
+  if (py::isinstance<py::list>(obj) || py::isinstance<py::tuple>(obj)) {
+    // list[int]
+    return obj.cast<std::vector<size_t>>();
+  } else if (py::isinstance<py::array>(obj)) {
+    // np.ndarray[int]
+    auto array = py::array::ensure(obj);
+
+    if (array.ndim() != 1) {
+      throw std::runtime_error("Input numpy array must be 1-dimensional.");
+    }
+
+    if (!(array.dtype().kind() == 'i') && !(array.dtype().kind() == 'u')) {
+      throw std::runtime_error(
+          "Input must be an integer array (signed or unsigned).");
+    }
+
+    auto buf = array.request();
+    std::vector<size_t> result(buf.size);
+    if (array.dtype().is(py::dtype::of<int8_t>())) {
+      auto ptr = static_cast<int8_t *>(buf.ptr);
+      std::copy(ptr, ptr + buf.size, result.begin());
+    } else if (array.dtype().is(py::dtype::of<int16_t>())) {
+      auto ptr = static_cast<int16_t *>(buf.ptr);
+      std::copy(ptr, ptr + buf.size, result.begin());
+    } else if (array.dtype().is(py::dtype::of<int32_t>())) {
+      auto ptr = static_cast<int32_t *>(buf.ptr);
+      std::copy(ptr, ptr + buf.size, result.begin());
+    } else if (array.dtype().is(py::dtype::of<int64_t>())) {
+      auto ptr = static_cast<int64_t *>(buf.ptr);
+      std::copy(ptr, ptr + buf.size, result.begin());
+    } else if (array.dtype().is(py::dtype::of<uint8_t>())) {
+      auto ptr = static_cast<uint8_t *>(buf.ptr);
+      std::copy(ptr, ptr + buf.size, result.begin());
+    } else if (array.dtype().is(py::dtype::of<uint16_t>())) {
+      auto ptr = static_cast<uint16_t *>(buf.ptr);
+      std::copy(ptr, ptr + buf.size, result.begin());
+    } else if (array.dtype().is(py::dtype::of<uint32_t>())) {
+      auto ptr = static_cast<uint32_t *>(buf.ptr);
+      std::copy(ptr, ptr + buf.size, result.begin());
+    } else if (array.dtype().is(py::dtype::of<uint64_t>())) {
+      auto ptr = static_cast<uint64_t *>(buf.ptr);
+      std::copy(ptr, ptr + buf.size, result.begin());
+    } else {
+      throw std::runtime_error("Unsupported integer type in numpy array.");
+    }
+    return result;
+  } else {
+    throw std::runtime_error(
+        "Unsupported type, expected list[int] or 1-dimensional np.ndarray.");
+  }
+}
+
+/************ binding  ***********/
+
+class PySegyBlockWriter {
+private:
+  SegyBlockWriter m_writer;
+
+public:
+  PySegyBlockWriter(const std::string &outname, const npuchar &textual,
+                    const npuchar &binary, const npuchar &extended_textual,
+                    int sample_format, size_t sample_count, bool overwrite)
+      : m_writer(outname, textual.data(), textual.size(), binary.data(),
+                 binary.size(), extended_textual.data(), extended_textual.size(),
+                 sample_format, sample_count, overwrite) {}
+
+  void close() { m_writer.close(); }
+
+  void finalize(const npuchar &data_trailer) {
+    py::gil_scoped_release release;
+    m_writer.finalize(data_trailer.data(), data_trailer.size());
+  }
+
+  void write_trace_block(const npuchar &trace_headers, const npfloat &samples) {
+    if (trace_headers.ndim() != 2 || trace_headers.shape(1) != kTraceHeaderSize) {
+      throw std::runtime_error("trace_headers must have shape (ntrace, 240)");
+    }
+    if (samples.ndim() != 2) {
+      throw std::runtime_error("samples must have shape (ntrace, nsample)");
+    }
+    size_t ntrace = static_cast<size_t>(samples.shape(0));
+    if (static_cast<size_t>(trace_headers.shape(0)) != ntrace) {
+      throw std::runtime_error("trace_headers rows must match samples rows");
+    }
+    size_t nt = static_cast<size_t>(samples.shape(1));
+
+    py::gil_scoped_release release;
+    m_writer.write_trace_block(trace_headers.data(), ntrace, samples.data(), nt);
+  }
+
+  void write_raw_trace_block(const npuchar &trace_headers,
+                             const npuchar &sample_bytes) {
+    if (trace_headers.ndim() != 2 || trace_headers.shape(1) != kTraceHeaderSize) {
+      throw std::runtime_error("trace_headers must have shape (ntrace, 240)");
+    }
+    size_t ntrace = static_cast<size_t>(trace_headers.shape(0));
+    size_t bytes_per_trace = 0;
+    if (ntrace == 0) {
+      if (sample_bytes.size() != 0) {
+        throw std::runtime_error(
+            "sample_bytes must be empty when trace_headers has zero rows");
+      }
+      return;
+    }
+    if (sample_bytes.ndim() == 1) {
+      if (sample_bytes.size() % ntrace != 0) {
+        throw std::runtime_error(
+            "sample byte count must be divisible by trace count");
+      }
+      bytes_per_trace = static_cast<size_t>(sample_bytes.size()) / ntrace;
+    } else if (sample_bytes.ndim() == 2) {
+      if (static_cast<size_t>(sample_bytes.shape(0)) != ntrace) {
+        throw std::runtime_error("sample_bytes rows must match trace count");
+      }
+      bytes_per_trace = static_cast<size_t>(sample_bytes.shape(1));
+    } else {
+      throw std::runtime_error("sample_bytes must be a 1D or 2D uint8 array");
+    }
+
+    py::gil_scoped_release release;
+    m_writer.write_raw_trace_block(trace_headers.data(), ntrace,
+                                   sample_bytes.data(), bytes_per_trace);
+  }
+
+  size_t trace_count() const { return m_writer.trace_count(); }
+  size_t sample_count() const { return m_writer.sample_count(); }
+  int sample_format() const { return m_writer.sample_format(); }
+  bool closed() const { return m_writer.closed(); }
+};
 
 class Pysegy : public SegyRW {
+private:
+  mutable std::mutex m_io_mutex;
+
+  template <typename Func> void run_io_without_gil(Func &&func) {
+    py::gil_scoped_release release;
+    std::lock_guard<std::mutex> lock(m_io_mutex);
+    check_open();
+    func();
+  }
+
 public:
   using SegyRW::SegyRW;
+
+  void scan() { run_io_without_gil([&]() { SegyRW::scan(); }); }
 
   npfloat read4d(size_t ib, size_t ie, size_t xb, size_t xe, size_t ob,
                  size_t oe, size_t tb, size_t te) {
@@ -48,7 +194,9 @@ public:
     size_t no = oe - ob;
     auto data = py::array_t<float>({ni, nx, no, nt});
     float *ptr = data.mutable_data();
-    SegyRW::read4d(ptr, ib, ie, xb, xe, ob, oe, tb, te);
+    run_io_without_gil([&]() {
+      SegyRW::read4d(ptr, ib, ie, xb, xe, ob, oe, tb, te);
+    });
     return data;
   }
 
@@ -68,14 +216,15 @@ public:
     size_t nx = xe - xb;
     auto data = py::array_t<float>({ni, nx, nt});
     float *ptr = data.mutable_data();
-    SegyRW::read3d(ptr, ib, ie, xb, xe, tb, te);
+    run_io_without_gil(
+        [&]() { SegyRW::read3d(ptr, ib, ie, xb, xe, tb, te); });
     return data;
   }
 
   npfloat read() {
     py::array_t<float> out(shape());
     float *ptr = out.mutable_data();
-    SegyRW::read(ptr);
+    run_io_without_gil([&]() { SegyRW::read(ptr); });
     return out;
   }
 
@@ -87,29 +236,62 @@ public:
     size_t nx = (m_meta.nx + stepx - 1) / stepx;
     auto data = py::array_t<float>({ni, nx});
     float *ptr = data.mutable_data();
-    SegyRW::read_tslice(ptr, t, stepi, stepx);
+    run_io_without_gil(
+        [&]() { SegyRW::read_tslice(ptr, t, stepi, stepx); });
     return data;
   }
 
-  void create_by_sharing_header(const std::string &segy_name,
-                                const npfloat &src, const py::list &start,
-                                bool is2d = false,
-                                const std::string &textual = "") {
+  void create_by_sharing_header(
+      const std::string &segy_name, const npfloat &src, const py::object &start,
+      bool is2d = false, const std::string &textual = "", bool strict = true,
+      bool start_time_from_zero = false, size_t dt_new = 0) {
     const float *ptr = src.data();
     std::vector<size_t> shape(src.shape(), src.shape() + src.ndim());
-    auto sta = start.cast<std::vector<size_t>>();
-    SegyRW::create_by_sharing_header(segy_name, ptr, shape, sta, is2d, textual);
+    auto sta = convert_to_vector(start);
+    run_io_without_gil([&]() {
+      SegyRW::create_by_sharing_header(segy_name, ptr, shape, sta, is2d,
+                                       textual, strict, start_time_from_zero,
+                                       dt_new);
+    });
   }
 
-  void create_by_sharing_header(const std::string &segy_name,
-                                const std::string &src_file,
-                                const py::list &shape, const py::list &start,
-                                bool is2d = false,
-                                const std::string &textual = "") {
-    auto sha = shape.cast<std::vector<size_t>>();
-    auto sta = start.cast<std::vector<size_t>>();
-    SegyRW::create_by_sharing_header(segy_name, src_file, sha, sta, is2d,
-                                     textual);
+  void create_by_sharing_header(
+      const std::string &segy_name, const std::string &src_file,
+      const py::object &shape, const py::object &start, bool is2d = false,
+      const std::string &textual = "", bool strict = true,
+      bool start_time_from_zero = false, size_t dt_new = 0) {
+    auto sha = convert_to_vector(shape);
+    auto sta = convert_to_vector(start);
+    run_io_without_gil([&]() {
+      SegyRW::create_by_sharing_header(segy_name, src_file, sha, sta, is2d,
+                                       textual, strict, start_time_from_zero,
+                                       dt_new);
+    });
+  }
+
+  void tofile(const std::string &binary_out_name, bool is2d, uint64_t offset) {
+    run_io_without_gil(
+        [&]() { SegyRW::tofile(binary_out_name, is2d, offset); });
+  }
+
+  void cut(const std::string &outname, const std::vector<size_t> &ranges,
+           bool is2d, const std::string &textual) {
+    run_io_without_gil([&]() { SegyRW::cut(outname, ranges, is2d, textual); });
+  }
+
+  npint32 find_traces(const npint64 &ii, const npint64 &ix,
+                      const py::object &io) {
+    npint64 iio = io.is_none() ? npint64() : io.cast<npint64>();
+    if (ii.size() != ix.size() || (!io.is_none() && iio.size() != ii.size())) {
+      throw std::runtime_error("the indices must have the same size.");
+    }
+    py::array_t<int32_t> out(ii.size());
+    int32_t *ptr = out.mutable_data();
+    const int64_t *pi = ii.data(), *px = ix.data();
+    const int64_t *po = io.is_none() ? nullptr : iio.data();
+    size_t n = ii.size();
+    run_io_without_gil([&]() { SegyRW::find_traces(ptr, pi, px, po, n); });
+    return out;
   }
 
   npfloat itrace(size_t n) {
@@ -120,7 +302,7 @@ public:
 
     py::array_t<float> out(m_meta.nt);
     float *ptr = out.mutable_data();
-    SegyRW::itrace(ptr, n);
+    run_io_without_gil([&]() { SegyRW::itrace(ptr, n); });
     return out;
   }
 
@@ -131,28 +313,58 @@ public:
 
     auto data = py::array_t<float>({end - beg, tend - tbeg});
     float *ptr = data.mutable_data();
-    SegyRW::collect(ptr, beg, end, tbeg, tend);
+    run_io_without_gil([&]() { SegyRW::collect(ptr, beg, end, tbeg, tend); });
     return data;
   }
 
-  npfloat collect(const npint32 &index, size_t tbeg, size_t tend) {
-    if (index.ndim() != 1 && index.size() == 0) {
-      throw std::runtime_error("Input index must be a 1D data.");
+  npfloat collect(const npint32 &indices, size_t tbeg, size_t tend) {
+    if (indices.ndim() != 1 && indices.size() == 0) {
+      throw std::runtime_error("Input indices must be a 1D data.");
     }
     if (tbeg > tend || tend > m_meta.nt) {
       throw std::out_of_range("`tbeg` or `tend` index out of bound.");
     }
 
-    size_t N = index.shape()[0];
-    const int32_t *idx = index.data();
+    size_t N = indices.shape()[0];
+    const int32_t *idx_ptr = indices.data();
+    std::vector<int32_t> idx(idx_ptr, idx_ptr + N);
 
     auto data = py::array_t<float>({N, tend - tbeg});
     float *ptr = data.mutable_data();
-    SegyRW::collect(ptr, idx, N, tbeg, tend);
+    run_io_without_gil(
+        [&]() { SegyRW::collect(ptr, idx.data(), N, tbeg, tend); });
     return data;
   }
 
+  std::string textual_header(char coding) {
+    check_open();
+    return SegyRW::textual_header(coding);
+  }
+  int bkeyi2(size_t loc) { return SegyRW::bkeyi2(check_binary(loc, 2)); }
+  int bkeyi4(size_t loc) { return SegyRW::bkeyi4(check_binary(loc, 4)); }
+  int keyi2(size_t n, size_t loc) {
+    check_trace(n, loc);
+    return SegyRW::keyi2(n, loc);
+  }
+  int keyi4(size_t n, size_t loc) {
+    check_trace(n, loc);
+    return SegyRW::keyi4(n, loc);
+  }
+  size_t check_binary(size_t loc, size_t size) const {
+    check_open();
+    if (loc < 1 || loc + size - 1 > kBinaryHeaderSize) {
+      throw std::out_of_range("Location out of bound: " + std::to_string(loc));
+    }
+    return loc;
+  }
+  int iline(size_t n) { return keyi4(n, m_keys.iline); }
+  int xline(size_t n) { return keyi4(n, m_keys.xline); }
+  int offset(size_t n) { return keyi4(n, m_keys.offset); }
+  int coordx(size_t n) { return keyi4(n, m_keys.xloc); }
+  int coordy(size_t n) { return keyi4(n, m_keys.yloc); }
+
   npuchar get_binary_header() {
+    check_open();
     py::array_t<uchar> out(segy::kBinaryHeaderSize);
     uchar *ptr = out.mutable_data();
     SegyRW::get_binary_header(ptr);
@@ -160,9 +372,7 @@ public:
   }
 
   npuchar get_trace_header(size_t n) {
-    if (n > ntrace()) {
-      throw std::out_of_range("Index out of bound." + std::to_string(n));
-    }
+    check_trace(n);
 
     py::array_t<uchar> out(segy::kTraceHeaderSize);
     uchar *ptr = out.mutable_data();
@@ -170,23 +380,54 @@ public:
     return out;
   }
 
-  npint32 get_trace_keys(const py::list &keys, const py::list &length,
+  npint32 get_trace_keys(const py::object &keys, const py::object &length,
                          size_t beg, size_t end) {
     if (beg > end || end > ntrace()) {
       throw std::out_of_range("`beg` or `end` Index out of bound.");
     }
-    if (keys.size() != length.size()) {
+
+    auto keysvec = convert_to_vector(keys);
+    auto lengthvec = convert_to_vector(length);
+
+    if (keysvec.size() != lengthvec.size()) {
       throw std::runtime_error("`keys` and `length` must have the same size.");
     }
-
-    auto keysvec = keys.cast<std::vector<size_t>>();
-    auto lengthvec = length.cast<std::vector<size_t>>();
 
     size_t n1 = end - beg;
     size_t n2 = keysvec.size();
     py::array_t<int> out({n1, n2});
     int *ptr = out.mutable_data();
-    SegyRW::get_trace_keys(ptr, keysvec, lengthvec, beg, end);
+    run_io_without_gil([&]() {
+      SegyRW::get_trace_keys(ptr, keysvec, lengthvec, beg, end);
+    });
+    return out;
+  }
+
+  npint32 get_trace_keys(const py::object &keys, const py::object &length,
+                         const npint32 &indices) {
+    auto keysvec = convert_to_vector(keys);
+    auto lengthvec = convert_to_vector(length);
+
+    if (keysvec.size() != lengthvec.size()) {
+      throw std::runtime_error("`keys` and `length` must have the same size.");
+    }
+
+    if (indices.ndim() != 1) {
+      throw std::runtime_error("Input indices must be a 1D data.");
+    }
+
+    size_t n1 = indices.size();
+    size_t n2 = keysvec.size();
+
+    py::array_t<int> out({n1, n2});
+    int *ptr = out.mutable_data();
+    const int32_t *idx_ptr = indices.data();
+    std::vector<int32_t> idx(idx_ptr, idx_ptr + n1);
+
+    run_io_without_gil([&]() {
+      SegyRW::get_trace_keys(ptr, keysvec, lengthvec, idx.data(), n1);
+    });
+
     return out;
   }
 
@@ -200,7 +441,7 @@ public:
     }
 
     const float *ptr = data.data();
-    SegyRW::write_itrace(ptr, n);
+    run_io_without_gil([&]() { SegyRW::write_itrace(ptr, n); });
   }
 
   void write_traces(const npfloat &data, size_t beg, size_t end, size_t tbeg,
@@ -213,24 +454,26 @@ public:
     }
 
     const float *ptr = data.data();
-    SegyRW::write_traces(ptr, beg, end, tbeg, tend);
+    run_io_without_gil(
+        [&]() { SegyRW::write_traces(ptr, beg, end, tbeg, tend); });
   }
 
-  void write_traces(const npfloat &data, const npint32 &index, size_t tbeg,
+  void write_traces(const npfloat &data, const npint32 &indices, size_t tbeg,
                     size_t tend) {
-    if (index.ndim() != 1) {
-      throw std::runtime_error("Input index must be a 1D data.");
+    if (indices.ndim() != 1) {
+      throw std::runtime_error("Input indices must be a 1D data.");
     }
     if (tbeg > tend || tend > m_meta.nt) {
       throw std::out_of_range("`tbeg` or `tend` index out of bound.");
     }
-    if (data.size() != index.size() * (tend - tbeg)) {
+    if (data.size() != indices.size() * (tend - tbeg)) {
       throw std::runtime_error("Input data size not match.");
     }
 
     const float *ptr = data.data();
-    const int32_t *idx = index.data();
-    SegyRW::write_traces(ptr, idx, index.shape()[0], tbeg, tend);
+    const int32_t *idx = indices.data();
+    size_t n = indices.shape()[0];
+    run_io_without_gil([&]() { SegyRW::write_traces(ptr, idx, n, tbeg, tend); });
   }
 
   void write(const npfloat &data) {
@@ -247,7 +490,7 @@ public:
     }
 
     const float *ptr = data.data();
-    SegyRW::write(ptr);
+    run_io_without_gil([&]() { SegyRW::write(ptr); });
   }
 
   void write3d(const npfloat &data, size_t ib, size_t ie, size_t xb, size_t xe,
@@ -264,7 +507,8 @@ public:
     }
 
     const float *ptr = data.data();
-    SegyRW::write3d(ptr, ib, ie, xb, xe, tb, te);
+    run_io_without_gil(
+        [&]() { SegyRW::write3d(ptr, ib, ie, xb, xe, tb, te); });
   }
 
   void write4d(const npfloat &data, size_t ib, size_t ie, size_t xb, size_t xe,
@@ -282,7 +526,8 @@ public:
     }
 
     const float *ptr = data.data();
-    SegyRW::write4d(ptr, ib, ie, xb, xe, ob, oe, tb, te);
+    run_io_without_gil(
+        [&]() { SegyRW::write4d(ptr, ib, ie, xb, xe, ob, oe, tb, te); });
   }
 
   std::map<std::string, int> get_keylocs() const {
@@ -327,9 +572,9 @@ public:
       out = py::array_t<int>({(int)m_meta.ni, 5});
       int *ptr = out.mutable_data();
       std::fill(ptr, ptr + out.size(), -1);
-      for (auto& linfo : m_iinfos) {
+      for (auto &linfo : m_iinfos) {
         ptr[0] = linfo.line;
-        if (!(linfo.count == 0 && linfo.idx.size() == 0)) {
+        if (!linfo.missing()) {
           ptr[1] = linfo.lstart;
           ptr[2] = linfo.lend;
           ptr[3] = linfo.itstart;
@@ -343,40 +588,27 @@ public:
       int *ptr = out.mutable_data();
       std::fill(ptr, ptr + out.size(), -1);
 
-      for (auto& linfo : m_iinfos) {
-        size_t xs = (linfo.lstart - m_meta.start_xline) / m_keys.xstep;
-        size_t xe = (linfo.lend - m_meta.start_xline) / m_keys.xstep;
-
-        if (xs > 0) {
-          for (size_t ix = 0; ix < xs; ix++) {
-            ptr[0] = linfo.line;
-            ptr[1] = linfo.lstart + ix * m_keys.xstep;
-            ptr += 6;
-          }
-        }
-
-        for (auto& xinfo : linfo.xinfos) {
+      for (size_t ii = 0; ii < m_meta.ni; ii++) {
+        auto &linfo = m_iinfos[ii];
+        for (size_t ix = 0; ix < m_meta.nx; ix++, ptr += 6) {
           ptr[0] = linfo.line;
-          ptr[1] = xinfo.line;
-          if (!(xinfo.count == 0 && xinfo.idx.size() == 0)) {
-            ptr[2] = xinfo.lstart;
-            ptr[3] = xinfo.lend;
-            ptr[4] = xinfo.itstart;
-            ptr[5] = xinfo.itend;
-          }
-          ptr += 6;
+          ptr[1] = m_meta.start_xline + (int64_t)ix * m_keys.xstep;
         }
-
-        if (xe < m_meta.nx) {
-          for (size_t ix = xe; ix < m_meta.nx; ix++) {
-            ptr[0] = linfo.line;
-            ptr[1] = linfo.lend + ix * m_keys.xstep;
-            ptr += 6;
+        if (linfo.missing()) {
+          continue;
+        }
+        int *line = ptr - m_meta.nx * 6;
+        size_t first = xl2ix(linfo.lstart);
+        for (size_t ix = 0; ix < linfo.xinfos.size(); ix++) {
+          auto &xinfo = linfo.xinfos[ix];
+          if (!xinfo.missing()) {
+            int *p = line + (first + ix) * 6;
+            p[2] = xinfo.lstart;
+            p[3] = xinfo.lend;
+            p[4] = xinfo.itstart;
+            p[5] = xinfo.itend;
           }
         }
-      }
-      if ((ptr - out.mutable_data()) != out.size()) {
-        std::runtime_error("Error when get lineinfo");
       }
     }
     return out;
@@ -424,7 +656,8 @@ void create_segy(const std::string &segyname, const npfloat &src,
   create_segy(segyname, ptr, kptr, shape, textual, bptr, tptr, keysize);
 }
 
-npfloat ieees_to_ibms(const npfloat &ieee_arr, bool is_litte_endian_input, bool is_big_endian_output) {
+npfloat ieees_to_ibms(const npfloat &ieee_arr, bool is_litte_endian_input,
+                      bool is_big_endian_output) {
   std::vector<size_t> shape_vec(ieee_arr.shape(),
                                 ieee_arr.shape() + ieee_arr.ndim());
   size_t size = ieee_arr.size();
@@ -435,14 +668,16 @@ npfloat ieees_to_ibms(const npfloat &ieee_arr, bool is_litte_endian_input, bool 
   float *ibm_ptr = ibm_arr.mutable_data();
 
   for (size_t i = 0; i < size; ++i) {
-    ibm_ptr[i] = segy::ieee_to_ibm(ieee_ptr[i], is_litte_endian_input, is_big_endian_output);
+    ibm_ptr[i] = segy::ieee_to_ibm(ieee_ptr[i], is_litte_endian_input,
+                                   is_big_endian_output);
   }
 
   return ibm_arr;
 }
 
 npfloat ibms_to_ieees(const npfloat &ibm_arr, bool is_big_endian) {
-  std::vector<int> shape_vec(ibm_arr.shape(), ibm_arr.shape() + ibm_arr.ndim());
+  std::vector<size_t> shape_vec(ibm_arr.shape(),
+                                ibm_arr.shape() + ibm_arr.ndim());
 
   size_t size = ibm_arr.size();
 
@@ -455,24 +690,38 @@ npfloat ibms_to_ieees(const npfloat &ibm_arr, bool is_big_endian) {
     ieee_ptr[i] = segy::ibm_to_ieee(ibm_ptr[i], is_big_endian);
   }
 
-  return ibm_arr;
+  return ieee_arr;
 }
 
 PYBIND11_MODULE(_CXX_SEGY, m) {
 
   g_check_signals_callback = checkSignals;
 
-
   // set global variable
   m.def("set_progress_callback", [](py::function func) {
-      g_progress_callback = [func](int current, int total) {
-          py::gil_scoped_acquire acquire;
-          func(current, total);
-      };
+    g_progress_callback = [func](int current, int total) {
+      py::gil_scoped_acquire acquire;
+      func(current, total);
+    };
   });
-  m.def("set_global_show_progress", [](bool show) {
-      g_show_progress = show;
-  });
+  m.def("set_global_show_progress", [](bool show) { g_show_progress = show; });
+
+  py::class_<PySegyBlockWriter>(m, "SegyBlockWriter")
+      .def(py::init<const std::string &, const npuchar &, const npuchar &,
+                    const npuchar &, int, size_t, bool>(),
+           py::arg("outname"), py::arg("textual"), py::arg("binary"),
+           py::arg("extended_textual"), py::arg("sample_format") = 0,
+           py::arg("sample_count") = 0, py::arg("overwrite") = false)
+      .def("close", &PySegyBlockWriter::close)
+      .def("finalize", &PySegyBlockWriter::finalize, py::arg("data_trailer"))
+      .def("write_trace_block", &PySegyBlockWriter::write_trace_block,
+           py::arg("trace_headers"), py::arg("samples"))
+      .def("write_raw_trace_block", &PySegyBlockWriter::write_raw_trace_block,
+           py::arg("trace_headers"), py::arg("sample_bytes"))
+      .def_property_readonly("trace_count", &PySegyBlockWriter::trace_count)
+      .def_property_readonly("sample_count", &PySegyBlockWriter::sample_count)
+      .def_property_readonly("sample_format", &PySegyBlockWriter::sample_format)
+      .def_property_readonly("closed", &PySegyBlockWriter::closed);
 
   py::class_<Pysegy>(m, "Pysegy")
       .def(py::init<const std::string &, bool>(), py::arg("segyname"),
@@ -511,12 +760,18 @@ PYBIND11_MODULE(_CXX_SEGY, m) {
       .def("coordy", &Pysegy::coordy, py::arg("n"))
       .def("get_binary_header", &Pysegy::get_binary_header)
       .def("get_trace_header", &Pysegy::get_trace_header, py::arg("n"))
-      .def("get_trace_keys", &Pysegy::get_trace_keys, py::arg("leys"),
-           py::arg("length"), py::arg("beg"), py::arg("end"))
+      .def("get_trace_keys",
+           py::overload_cast<const py::object &, const py::object &, size_t,
+                             size_t>(&Pysegy::get_trace_keys),
+           py::arg("keys"), py::arg("length"), py::arg("beg"), py::arg("end"))
+      .def("get_trace_keys",
+           py::overload_cast<const py::object &, const py::object &,
+                             const npint32 &>(&Pysegy::get_trace_keys),
+           py::arg("keys"), py::arg("length"), py::arg("indices"))
       .def("itrace", &Pysegy::itrace, py::arg("n"))
       .def("collect",
            py::overload_cast<const npint32 &, size_t, size_t>(&Pysegy::collect),
-           py::arg("index"), py::arg("tbeg"), py::arg("tend"))
+           py::arg("indices"), py::arg("tbeg"), py::arg("tend"))
       .def("collect",
            py::overload_cast<size_t, size_t, size_t, size_t>(&Pysegy::collect),
            py::arg("beg"), py::arg("end"), py::arg("tbeg"), py::arg("tend"))
@@ -525,6 +780,9 @@ PYBIND11_MODULE(_CXX_SEGY, m) {
       .def("get_keylocs", &Pysegy::get_keylocs)
       .def("get_metainfo", &Pysegy::get_metainfo)
       .def("get_lineInfo", &Pysegy::get_lineInfo)
+
+      .def("find_traces", &Pysegy::find_traces, py::arg("ii"), py::arg("ix"),
+           py::arg("io") = py::none())
 
       // read
       .def("set_segy_type", &Pysegy::set_segy_type, py::arg("ndim"))
@@ -538,22 +796,27 @@ PYBIND11_MODULE(_CXX_SEGY, m) {
       .def("read_tslice", &Pysegy::read_tslice, py::arg("t"),
            py::arg("stepi") = 1, py::arg("stepx") = 1)
       .def("tofile", &Pysegy::tofile, py::arg("binary_out_name"),
-           py::arg("as_2d") = false)
+           py::arg("as_2d") = false, py::arg("offset") = 0)
       .def("cut", &Pysegy::cut, py::arg("outname"), py::arg("ranges"),
            py::arg("is2d") = false, py::arg("textual") = "")
-      .def("create_by_sharing_header",
-           py::overload_cast<const std::string &, const npfloat &,
-                             const py::list &, bool, const std::string &>(
-               &Pysegy::create_by_sharing_header),
-           py::arg("segy_name"), py::arg("src"), py::arg("start"),
-           py::arg("is2d") = false, py::arg("textual") = "")
+      .def(
+          "create_by_sharing_header",
+          py::overload_cast<const std::string &, const npfloat &,
+                            const py::object &, bool, const std::string &, bool,
+                            bool, size_t>(&Pysegy::create_by_sharing_header),
+          py::arg("segy_name"), py::arg("src"), py::arg("start"),
+          py::arg("is2d") = false, py::arg("textual") = "",
+          py::arg("strict") = true, py::arg("start_time_from_zero") = false,
+          py::arg("dt_new") = 0)
       .def("create_by_sharing_header",
            py::overload_cast<const std::string &, const std::string &,
-                             const py::list &, const py::list &, bool,
-                             const std::string &>(
+                             const py::object &, const py::object &, bool,
+                             const std::string &, bool, bool, size_t>(
                &Pysegy::create_by_sharing_header),
            py::arg("segy_name"), py::arg("src_file"), py::arg("shape"),
-           py::arg("start"), py::arg("is2d") = false, py::arg("textual") = "")
+           py::arg("start"), py::arg("is2d") = false, py::arg("textual") = "",
+           py::arg("strict") = true, py::arg("start_time_from_zero") = false,
+           py::arg("dt_new") = 0)
 
       // for write
       .def("set_bkeyi2", &Pysegy::set_bkeyi2, py::arg("loc"), py::arg("val"))
@@ -577,7 +840,8 @@ PYBIND11_MODULE(_CXX_SEGY, m) {
       .def("write_traces",
            py::overload_cast<const npfloat &, const npint32 &, size_t, size_t>(
                &Pysegy::write_traces),
-           py::arg("data"), py::arg("index"), py::arg("tbeg"), py::arg("tend"))
+           py::arg("data"), py::arg("indices"), py::arg("tbeg"),
+           py::arg("tend"))
       .def("write", &Pysegy::write, py::arg("data"))
       .def("write3d", &Pysegy::write3d, py::arg("data"), py::arg("ib"),
            py::arg("ie"), py::arg("xb"), py::arg("xe"), py::arg("tb"),
@@ -591,6 +855,7 @@ PYBIND11_MODULE(_CXX_SEGY, m) {
       .def_property_readonly("ndim", &Pysegy::ndim)
       .def_property_readonly("shape", &Pysegy::shape)
       .def_property_readonly("is_scanned", &Pysegy::is_scanned)
+      .def_property_readonly("nmisfit", &Pysegy::nmisfit)
 
       ;
 
@@ -602,7 +867,8 @@ PYBIND11_MODULE(_CXX_SEGY, m) {
       py::arg("segyname"), py::arg("src"), py::arg("keys"), py::arg("textual"),
       py::arg("bheader"), py::arg("theader"));
   m.def("ieee_to_ibm", py::overload_cast<float, bool, bool>(&segy::ieee_to_ibm),
-        py::arg("value"), py::arg("is_litte_endian_input"), py::arg("is_big_endian_output")=true);
+        py::arg("value"), py::arg("is_litte_endian_input"),
+        py::arg("is_big_endian_output") = true);
   m.def("ibm_to_ieee", py::overload_cast<float, bool>(&segy::ibm_to_ieee),
         py::arg("value"), py::arg("is_big_endian"));
   m.def("ieees_to_ibms", &ieees_to_ibms, py::arg("ieee_arr"),

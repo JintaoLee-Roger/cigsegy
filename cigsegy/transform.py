@@ -13,7 +13,7 @@ import numpy as np
 
 
 def get_transform_metrix(p1: np.ndarray, p2: np.ndarray) -> np.ndarray:
-    """
+    r"""
     Calculate affine transform metrix `H` using LSTSQ, and ignore w.
 
     p2 = H \cdot p1
@@ -30,21 +30,19 @@ def get_transform_metrix(p1: np.ndarray, p2: np.ndarray) -> np.ndarray:
     H : array-like
         shape is (3, 3)
     """
-    p1 = np.array(p1)
-    p2 = np.array(p2)
+    p1 = np.asarray(p1, float)
+    p2 = np.asarray(p2, float)
     assert len(p1) == len(p2)
-    N = len(p1)
-    assert N >= 3
+    assert len(p1) >= 3
 
-    A = np.zeros((2 * N, 6), float)
-    b = p2.flatten()
-    for i in range(N):
-        A[2 * i] = [p1[i, 0], p1[i, 1], 1, 0, 0, 0]
-        A[2 * i + 1] = [0, 0, 0, p1[i, 0], p1[i, 1], 1]
-    H, residuals, rank, s = np.linalg.lstsq(A, b, rcond=None)
-    H = np.concatenate([H, [0, 0, 1]], 0)
-
-    return H.reshape(3, 3)
+    # around the middle of the points: coordinates can be so large that the
+    # shift would hide everything else
+    c1, c2 = p1.mean(0), p2.mean(0)
+    A = np.linalg.lstsq(p1 - c1, p2 - c2, rcond=None)[0].T
+    H = np.eye(3)
+    H[:2, :2] = A
+    H[:2, 2] = c2 - A @ c1
+    return H
 
 
 def apply_transform(p: np.ndarray,

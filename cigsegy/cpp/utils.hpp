@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cctype>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -52,6 +53,8 @@ constexpr size_t kBSampleIntervalField = 17;
 constexpr size_t kBSampleCountField = 21;
 constexpr size_t kBSampleFormatField = 25;
 constexpr size_t kBTraceSortingCodeField = 29;
+constexpr size_t kBLongSampleCountField = 69;  // 4 bytes, since rev 2
+constexpr size_t kBExtendedHeadersField = 305; // since rev 1
 
 // const trace header field
 constexpr size_t kTStartTimeField = 105; // in ms
@@ -65,6 +68,11 @@ constexpr size_t kDefaultCrosslineField = 193;
 constexpr size_t kDefaultXField = 73;
 constexpr size_t kDefaultYField = 77;
 constexpr size_t kInvalid = std::numeric_limits<size_t>::max();
+constexpr size_t kSignalCheckInterval = 1024;
+
+static_assert(
+    (kSignalCheckInterval & (kSignalCheckInterval - 1)) == 0,
+    "kSignalCheckInterval must be a power of two");
 
 // A key map that convert EBCDIC to ASCII format
 const std::unordered_map<uchar, char> kEBCDICtoASCIImap = {
@@ -142,104 +150,90 @@ template <typename T> T swap_endian(T u) {
   return dest.u;
 }
 
+// Compilers turn it into one instruction
+inline uint32_t swap_bytes(uint32_t v) {
+  return (v >> 24) | ((v >> 8) & 0x0000ff00U) | ((v << 8) & 0x00ff0000U) |
+         (v << 24);
+}
+
+inline uint32_t float_to_bits(float value) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  return bits;
+}
+
+inline float bits_to_float(uint32_t bits) {
+  float value = 0.0f;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+
+// All 2^32 values are the same as with the plain formulas
 inline float ieee_to_ibm(float value, bool is_litte_endian_input, bool is_big_endian_output=true) {
+  uint32_t bits = float_to_bits(value);
   if (!is_litte_endian_input) {
-    value = swap_endian<float>(value);
+    bits = swap_bytes(bits);
   }
+  const uint32_t sign = bits & 0x80000000U;
+  uint32_t mantissa = bits & 0x007fffffU;
+  int exponent2 = static_cast<int>((bits >> 23) & 0xffU);
+  uint32_t out = sign;
 
-  int32_t *addr = reinterpret_cast<int32_t *>(&value);
-  int32_t int_val = *addr;
-
-  int32_t sign = (int_val >> 31) & 1;
-  int32_t exponent = ((int_val & 0x7f800000) >> 23) - 127;
-  int32_t fraction = int_val & 0x007fffff;
-
-  if ((int_val & 0x7fffffff) == 0) {
-    return sign ? -0.0f : 0.0f;
+  if (exponent2 == 255) {
+    // IBM 32-bit float has no NaN/Inf. Use the largest finite IBM value so the
+    // follow-up IBM->IEEE conversion overflows to signed infinity.
+    out |= 0x7fffffffU;
+  } else if (exponent2 != 0 || mantissa != 0) {
+    if (exponent2 == 0) { // denormal
+      exponent2 = 1;
+      while (!(mantissa & 0x00800000U)) {
+        mantissa <<= 1;
+        --exponent2;
+      }
+    } else {
+      mantissa |= 0x00800000U;
+    }
+    exponent2 += 129; // >= 0, 256 is 2^0
+    const int exponent16 = exponent2 / 4 + 1;
+    const int shift = 4 * exponent16 - exponent2 - 1;
+    const uint32_t rest = mantissa & ((1U << shift) - 1);
+    const uint32_t half = (1U << shift) >> 1;
+    mantissa >>= shift;
+    if (shift && (rest > half || (rest == half && (mantissa & 1U)))) {
+      ++mantissa; // half to even, it never needs another digit
+    }
+    out |= (static_cast<uint32_t>(exponent16) << 24) | mantissa;
   }
+  return bits_to_float(is_big_endian_output ? swap_bytes(out) : out);
+}
 
-  fraction <<= 1; // 24 bits
-
-  fraction |= 0x01000000; // add 1, 25 bits
-
-  // convert 2-base to 16-base
-  fraction <<= (exponent & 3); // 28 bits
-  exponent >>= 2;
-
-  if (fraction & 0x0f000000) { // 24 bits
-    fraction >>= 4;
-    exponent += 1;
+// What 1 in the 24-bit fraction is worth, for each value of the first byte
+struct IbmScale {
+  double value[256];
+  IbmScale() {
+    for (int i = 0; i < 256; ++i) {
+      value[i] = std::ldexp(i & 0x80 ? -1.0 : 1.0, 4 * ((i & 0x7f) - 64) - 24);
+    }
   }
+};
 
-  exponent += 64;
+inline const double *ibm_scale() {
+  static const IbmScale scale;
+  return scale.value;
+}
 
-  int32_t ibm_value;
-  if (exponent > 127) {
-    return (sign ? -std::numeric_limits<float>::max()
-                 : std::numeric_limits<float>::max());
-  } else if (exponent <= 0) {
-    ibm_value = (sign << 31) | fraction;
-  } else {
-    ibm_value = (sign << 31) | (exponent << 24) | fraction;
-  }
-
-  float *float_addr = reinterpret_cast<float *>(&ibm_value);
-
-  if (is_big_endian_output) {
-    return swap_endian<float>(*float_addr);
-  }
-  return *float_addr;
+// The product is exact in double, so it is rounded only once
+inline float ibm_bits_to_ieee(uint32_t bits, const double *scale) {
+  return static_cast<float>(static_cast<int32_t>(bits & 0x00ffffffU) *
+                            scale[bits >> 24]);
 }
 
 inline float ibm_to_ieee(float value, bool is_big_endian_input) {
+  uint32_t bits = float_to_bits(value);
   if (is_big_endian_input) {
-    value = swap_endian<float>(value);
+    bits = swap_bytes(bits);
   }
-
-  int32_t *int_addr = reinterpret_cast<int32_t *>(&value);
-  int32_t int_val = *int_addr;
-
-  int32_t sign = (int_val >> 31) & 1;
-  int32_t fraction = int_val & 0x00ffffff;
-
-  if (fraction == 0) {
-    return sign ? -0.0f : 0.0f;
-  }
-
-  // Convert exponent to be of base 2 and remove IBM exponent bias.
-  int32_t exponent = ((int_val & 0x7f000000) >> 22) - 256;
-
-  // Drop the last bit since we can store only 23 bits in IEEE.
-  fraction >>= 1;
-
-  // Normalize such that the implicit leading bit of the fraction is 1.
-  while (fraction && (fraction & 0x00800000) == 0) {
-    fraction <<= 1;
-    --exponent;
-  }
-
-  // Drop the implicit leading bit.
-  fraction &= 0x007fffff;
-
-  // Add IEEE bias to the exponent.
-  exponent += 127;
-
-  // Handle overflow.
-  if (exponent >= 255) {
-    return (sign ? -std::numeric_limits<float>::max()
-                 : std::numeric_limits<float>::max());
-  }
-
-  int32_t ieee_value;
-
-  // Handle underflow.
-  if (exponent <= 0)
-    ieee_value = (sign << 31) | fraction;
-  else
-    ieee_value = (sign << 31) | (exponent << 23) | fraction;
-
-  float *float_addr = reinterpret_cast<float *>(&ieee_value);
-  return *float_addr;
+  return ibm_bits_to_ieee(bits, ibm_scale());
 }
 
 inline float ibm_to_ieee(const void *src) {
@@ -266,7 +260,7 @@ inline char getEBCIDfromASCII(char c) {
 inline bool isTextInEBCDICFormat(const char *text, size_t size) {
   size_t alnumASCII = 0;
   for (size_t i = 0; i < size; i++) {
-    if (std::isalnum(text[i]))
+    if (std::isalnum(static_cast<uchar>(text[i])))
       alnumASCII++;
   }
 
@@ -290,26 +284,26 @@ void convert2npT(float *dst, const char *src, size_t size) {
 }
 
 inline void convert2npibm(float *dst, const char *src, size_t size) {
-  const float *_src = reinterpret_cast<const float *>(src);
+  const double *scale = ibm_scale();
   for (size_t i = 0; i < size; ++i) {
-    dst[i] = ibm_to_ieee(_src[i], true);
+    uint32_t bits;
+    std::memcpy(&bits, src + i * 4, 4);
+    dst[i] = ibm_bits_to_ieee(swap_bytes(bits), scale);
   }
 }
 
 template <typename T>
 void float2sgyT(char *dst, const float *src, size_t size) {
-  T *_dst = reinterpret_cast<T *>(dst);
-
   for (size_t i = 0; i < size; ++i) {
-    _dst[i] = swap_endian<T>(static_cast<T>(src[i]));
+    T value = swap_endian<T>(static_cast<T>(src[i]));
+    std::memcpy(dst + i * sizeof(T), &value, sizeof(T));
   }
 }
 
 inline void float2sgyibm(char *dst, const float *src, size_t size) {
-  float *_dst = reinterpret_cast<float *>(dst);
-
   for (size_t i = 0; i < size; ++i) {
-    _dst[i] = ieee_to_ibm(src[i], true, true);
+    float value = ieee_to_ibm(src[i], true, true);
+    std::memcpy(dst + i * sizeof(float), &value, sizeof(float));
   }
 }
 
@@ -627,6 +621,12 @@ inline int cal_progress_steps(int total, bool show_progress, int min_iters = 100
 
     return total / max_iters;
 
+}
+
+inline void check_signals_periodically(size_t iteration) {
+    if ((iteration & (kSignalCheckInterval - 1)) == 0) {
+        g_check_signals_callback();
+    }
 }
 
 } // namespace segy

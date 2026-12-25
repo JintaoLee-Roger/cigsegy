@@ -25,6 +25,135 @@ from typing import List, Tuple, overload
 import numpy as np
 
 
+class SegyBlockWriter:
+    """
+    Low-level sequential C++ SEG-Y block writer.
+
+    This class is the performance backend used by ``cigsegy.SegyWriter`` when
+    writing file-order trace blocks.  It writes the 3200-byte textual header,
+    400-byte binary header, optional extended textual headers, and then accepts
+    trace blocks in file order.
+
+    Parameters
+    ----------
+    outname
+        Output SEG-Y file path.
+    textual
+        1D ``uint8`` array with exactly 3200 bytes.
+    binary
+        1D ``uint8`` array with exactly 400 bytes.  When ``sample_format`` or
+        ``sample_count`` is 0, bytes 25 and 21 of this header are used.
+    extended_textual
+        1D ``uint8`` array.  The length must be 0 or a multiple of 3200 bytes.
+    sample_format
+        SEG-Y sample format code.  Use 0 to read it from the binary header.
+        Supported values follow cigsegy write support: 1, 2, 3, 5, 8, 10, 11,
+        and 16.
+    sample_count
+        Number of samples per trace.  Use 0 to read it from the binary header
+        or infer it from the first raw block.
+    overwrite
+        Whether to replace an existing output file.
+
+    Notes
+    -----
+    This is intentionally a narrow backend API.  Most users should prefer
+    ``cigsegy.SegyWriter``.
+    """
+
+    def __init__(
+        self,
+        outname: str,
+        textual: np.ndarray,
+        binary: np.ndarray,
+        extended_textual: np.ndarray,
+        sample_format: int = 0,
+        sample_count: int = 0,
+        overwrite: bool = False,
+    ) -> None:
+        """
+        Open the output file and write textual, binary, and extended textual
+        headers immediately.
+        """
+
+    def close(self) -> None:
+        """
+        Close the output file without writing additional data.
+
+        Calling ``close`` is safe more than once.  Prefer ``finalize`` after a
+        successful write so a data trailer can be appended if needed.
+        """
+
+    def finalize(self, data_trailer: np.ndarray) -> None:
+        """
+        Append the optional data trailer, flush the file, and close the writer.
+
+        Parameters
+        ----------
+        data_trailer
+            1D ``uint8`` array.  Pass an empty array when there is no trailer.
+        """
+
+    def write_trace_block(self, trace_headers: np.ndarray, samples: np.ndarray) -> None:
+        """
+        Write a file-order block of trace headers and floating-point samples.
+
+        Parameters
+        ----------
+        trace_headers
+            ``uint8`` array with shape ``(ntrace, 240)``.
+        samples
+            ``float32``-compatible array with shape ``(ntrace, nsample)``.
+            The C++ backend encodes samples according to ``sample_format``.
+
+        Notes
+        -----
+        This path performs ``float32`` to SEG-Y sample-format conversion.  For
+        bit-preserving sample bytes, use ``write_raw_trace_block``.
+        """
+
+    def write_raw_trace_block(self, trace_headers: np.ndarray, sample_bytes: np.ndarray) -> None:
+        """
+        Write a file-order block with sample bytes already encoded.
+
+        Parameters
+        ----------
+        trace_headers
+            ``uint8`` array with shape ``(ntrace, 240)``.
+        sample_bytes
+            ``uint8`` array with shape ``(ntrace, bytes_per_trace)`` or a flat
+            1D byte array divisible by ``ntrace``.
+
+        Notes
+        -----
+        No IBM/IEEE/integer conversion is performed; bytes are copied as-is.
+        """
+
+    @property
+    def trace_count(self) -> int:
+        """
+        Number of traces written so far.
+        """
+
+    @property
+    def sample_count(self) -> int:
+        """
+        Number of samples per trace used by the writer.
+        """
+
+    @property
+    def sample_format(self) -> int:
+        """
+        SEG-Y sample format code used by the writer.
+        """
+
+    @property
+    def closed(self) -> bool:
+        """
+        Whether the underlying file handle has been closed.
+        """
+
+
 class Pysegy:
     """
     Pysegy: A Python class for scanning, accessing, reading, and modifying SEG-Y file headers and data.
@@ -231,6 +360,7 @@ class Pysegy:
         Note: the trace header is raw data, i.e., big endian
         """
 
+    @overload
     def get_trace_keys(
         self,
         keys: List,
@@ -256,6 +386,31 @@ class Pysegy:
         -------
         numpy.ndarray[numpy.int32]
             shape is (end-beg, len(keys))
+        """
+
+    @overload
+    def get_trace_keys(
+        self,
+        keys: List,
+        length: List,
+        indices: np.ndarray,
+    ) -> np.ndarray:
+        """
+        get the trace keys from indices array
+
+        Parameters
+        ------------
+        keys : List
+            location
+        length : List
+            keys' length
+        indices : numpy.ndarray
+            1D array, np.int32,
+
+        Returns
+        -------
+        numpy.ndarray[numpy.int32]
+            shape is (indices.shape[0], len(keys))
         """
 
     def itrace(self, n: int) -> np.ndarray:
@@ -287,15 +442,15 @@ class Pysegy:
         """
 
     @overload
-    def collect(self, index: np.ndarray, tbeg: int, tend: int) -> np.ndarray:
+    def collect(self, indices: np.ndarray, tbeg: int, tend: int) -> np.ndarray:
         """
-        Collect the data from the index array. This funcion is useful 
+        Collect the data from the indices array. This funcion is useful 
         when collect unsorted traces. if a index is negative, the trace 
         will be filled by fills (0 is default).
 
         Parameters
         -----------
-        index : numpy.ndarray
+        indices : numpy.ndarray
             1D array, np.int32, 
         tbeg : int
             the start time index
@@ -309,8 +464,8 @@ class Pysegy:
 
         Examples
         ---------
-        >>> index = np.array([10, -1, 200, 300])
-        >>> data = Pysegy('out.segy').collect(index, 0, 1000)
+        >>> indices = np.array([10, -1, 200, 300])
+        >>> data = Pysegy('out.segy').collect(indices, 0, 1000)
         >>> data.shape # (4, 1000)
         >>> np.allclose(data[1], 0) # True
         """
@@ -399,6 +554,7 @@ class Pysegy:
         self,
         binary_out_name: str,
         as_2d=False,
+        offset: int = 0,
     ) -> None:
         """
         """
@@ -419,6 +575,9 @@ class Pysegy:
         start: List,
         is2d: bool = False,
         textual: str = "",
+        strict: bool = True,
+        start_time_from_zero: bool = False,
+        dt_new: int = 0,
     ) -> None:
         """
         """
@@ -432,6 +591,9 @@ class Pysegy:
         start: List,
         is2d: bool = False,
         textual: str = "",
+        strict: bool = True,
+        start_time_from_zero: bool = False,
+        dt_new: int = 0,
     ) -> None:
         """
         """
@@ -492,7 +654,7 @@ class Pysegy:
     def write_traces(
         self,
         data: np.ndarray,
-        index: np.ndarray,
+        indices: np.ndarray,
         tbeg: int,
         tend: int,
     ) -> None:

@@ -20,6 +20,8 @@ Documents: [https://cigsegy.readthedocs.io](https://cigsegy.readthedocs.io) \n
 pypi: [https://pypi.org/project/cigsegy](https://pypi.org/project/cigsegy) 
 """
 
+import os
+
 
 class ExceptionWrapper:
     """
@@ -36,7 +38,8 @@ class ExceptionWrapper:
 
     def __init__(self, e, custom=''):
         if custom:
-            self.exception = type(e)(f"{e.args[0]}\n\t{custom}", *e.args[1:])
+            message = str(e) or e.__class__.__name__
+            self.exception = type(e)(f"{message}\n\t{custom}", *e.args[1:])
         else:
             self.exception = e
 
@@ -65,18 +68,22 @@ def progress_callback(current, total):
         pbar = None
 
 from .cpp import _CXX_SEGY
-_CXX_SEGY.set_progress_callback(progress_callback)
+if os.environ.get("CIGSEGY_BUILDING_DOCS") != "1":
+    _CXX_SEGY.set_progress_callback(progress_callback)
 # _CXX_SEGY.set_global_show_progress(False)
 from .cpp._CXX_SEGY import Pysegy
 
 from .deprecated import *
 from .factories import *
 from .segynp import SegyNP
+from .geometry import inspect
 from . import plot
 from . import tools
 from . import utils
+from . import geometry
 from . import interp
 from . import transform
 from . import constinfo
 from . import createtool
 from .createtool import SegyCreate
+from .writer import SegyWriter

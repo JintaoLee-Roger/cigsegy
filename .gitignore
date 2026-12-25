@@ -32,6 +32,8 @@ compile_commands.json
 *.lib
 *_
 
+test*
+
 test.*
 thridpart/
 .cache
@@ -40,6 +42,7 @@ Dist/
 dist_*
 das/
 *.ipynb
+test*.py
 
 *.png
 *.pdf

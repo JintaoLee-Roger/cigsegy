@@ -179,8 +179,9 @@ def align_coordinates(
     ic_gt_t = apply_transform(xy_gt, transt, True)
 
     # 5. interpolate data_gt_t using datat
-    ic_gt_t[:, 0] -= ict_t[:, 0].min()
-    ic_gt_t[:, 1] -= ict_t[:, 1].min()
+    first, last = ict_t.min(0), ict_t.max(0)
+    step = (last - first) / np.maximum([n1 - 1, n2 - 1], 1)  # of the line numbers
+    ic_gt_t = (ic_gt_t - first) / np.where(step == 0, 1, step)
 
     # another mask to filter the grid points, avoid interpolation out of the boundary
     mask2 = (ic_gt_t[:, 0] >= 0) & (ic_gt_t[:, 0] < n1-1) & \
