@@ -30,30 +30,42 @@ namespace segy {
 struct LineInfo {
 
   /*
-  (count == 0 && idx.size() == 0) ==> this line is missing
-  (count == 0 && idx.size() > 0) ==> this line is not continuous and we fill idx
-  for fast reading (count == Invalid) ==> this line is continuous, but we don't
-  set idx (count > 0) ==> this line is continuous and we set count
+  count == 0: this line is missing
+  count == kInvalid: some traces are missing or repeated, or have damaged
+                     headers: where a trace belongs has to be read from its header
+  count > 0: the traces follow each other without gaps
   */
 
   bool isline;
-  size_t line;    // iline/xline number for this line
-  size_t itstart; // for this line, start trace index
-  size_t itend;   // for this line, end trace index
-  size_t count;   // the number of traces for this line
-  size_t lstart;  // the start xline/offset
-  size_t lend;    // the end xline/offset
+  int64_t line = -1;   // iline/xline number for this line
+  size_t itstart;      // for this line, start trace index
+  size_t itend;        // for this line, end trace index
+  bool reversed = false; // from lend to lstart
+  int64_t guessed_start = 0;  // so many headers at the start are damaged
+  int64_t guessed_end = 0;    // so many headers at the end are damaged
+  bool dropped_end = false;   // there was one more trace at the end
+  size_t count;        // the number of traces for this line
+  int64_t lstart = -1; // the start xline/offset
+  int64_t lend = -1;   // the end xline/offset
 
-  // if not continuous, record all idx
+  // the trace of each position. Only for lines that cannot be searched, and
+  // only filled when it is needed: it reads all headers of the line
   std::vector<size_t> idx;
 
   std::vector<LineInfo> xinfos; // XLineInfos for Line
 
   LineInfo(bool t)
-      : isline(t), itstart(kInvalid), itend(kInvalid), count(kInvalid),
-        lstart(kInvalid), lend(kInvalid) {}
+      : isline(t), itstart(kInvalid), itend(kInvalid), count(0) {}
 
+  bool missing() const { return count == 0; }
   void set_xinfos(size_t size) { xinfos.resize(size, LineInfo(false)); }
+};
+
+// Traces that follow each other and have the same line number
+struct LineRun {
+  int64_t value;
+  size_t beg;
+  size_t end;
 };
 
 class SegyRW : public SegyBase {
@@ -116,7 +128,11 @@ public:
   void write4d(const float *data, size_t ib, size_t ie, size_t xb, size_t xe,
                size_t ob, size_t oe, size_t tb, size_t te);
 
-  // Geometry view?
+  // The trace of each position (iline, xline[, offset], from 0), -1: none
+  void find_traces(int32_t *dst, const int64_t *ii, const int64_t *ix,
+                   const int64_t *io, size_t n);
+  // Traces whose line numbers do not fit in, as far as the scan has seen them
+  size_t nmisfit() const { return m_nmisfit; }
 
 protected:
   std::vector<LineInfo> m_iinfos;
@@ -125,20 +141,58 @@ private:
   size_t m_ndim = 2;
   bool isScan = false;
 
+  size_t m_nmisfit = 0;
+
   bool isPreStack();
-  inline size_t xl2ix(size_t xl) {
-    return (xl - m_meta.start_xline) / m_keys.xstep;
+
+protected:
+  // Which position a line number is, kInvalid if it is outside of the volume
+  static size_t to_index(int64_t value, int64_t start, int64_t step,
+                         size_t size) {
+    int64_t d = value - start;
+    if (step < 0) {
+      d = -d;
+      step = -step;
+    }
+    if (d < 0 || static_cast<uint64_t>(d / step) >= size) {
+      return kInvalid;
+    }
+    return static_cast<size_t>(d / step);
   }
-  inline size_t of2io(size_t of) {
-    return (of - m_meta.start_offset) / m_keys.ostep;
+  size_t xl2ix(int64_t xl) const {
+    return to_index(xl, m_meta.start_xline, m_keys.xstep, m_meta.nx);
   }
-  inline size_t itx2ix(size_t it) { return xl2ix(xline(it)); }
-  inline size_t itx2io(size_t it) { return of2io(offset(it)); }
-  bool NoOverlap(LineInfo &linfo, size_t s, size_t e);
-  void find_idx(std::array<size_t, 4> &idx, LineInfo &linfo, size_t xs,
-                size_t xe);
-  void find_nearest_idx(LineInfo &linfo, size_t xs, size_t xe, size_t &its,
-                        size_t &ite);
+  size_t of2io(int64_t of) const {
+    return to_index(of, m_meta.start_offset, m_keys.ostep, m_meta.no);
+  }
+  size_t rank_of(const LineInfo &linfo, size_t it) {
+    return linfo.isline ? xl2ix(xline(it)) : of2io(offset(it));
+  }
+  size_t rank_first(const LineInfo &linfo) const {
+    return linfo.isline ? xl2ix(linfo.lstart) : of2io(linfo.lstart);
+  }
+  size_t rank_last(const LineInfo &linfo) const {
+    return linfo.isline ? xl2ix(linfo.lend) : of2io(linfo.lend);
+  }
+
+private:
+  size_t count_not_empty();
+  template <typename Key>
+  std::vector<LineRun> split_runs(size_t beg, size_t end, int64_t step,
+                                  const char *name, Key key);
+  template <typename Key>
+  void repair_ends(LineInfo &linfo, int64_t step, Key key);
+  void set_ends(LineInfo &linfo);
+  void fill_idx(LineInfo &linfo);
+  size_t last_upto(LineInfo &linfo, size_t k);
+  size_t locate(LineInfo &linfo, size_t k);
+  bool in_order(const LineInfo &linfo, size_t beg, size_t end, size_t k);
+  template <typename Func>
+  void each_trace(LineInfo &linfo, size_t ks, size_t ke, size_t ts, Func func);
+  template <typename Func>
+  void each_xline(LineInfo &linfo, size_t xs, size_t xe, Func func);
+  size_t count_traces(size_t is, size_t ie, size_t xs, size_t xe, size_t os,
+                      size_t oe);
 
   void _read_inner(float *dst, LineInfo &linfo, size_t ks, size_t ke, size_t ts,
                    size_t te);
@@ -167,7 +221,7 @@ private:
 
 inline void SegyRW::set_segy_type(size_t ndim) {
   if (ndim < 2 || ndim > 4) {
-    std::runtime_error("Error SEG-Y type, 2 for 2D, 3 for poststack, 4 for "
+    throw std::runtime_error("Error SEG-Y type, 2 for 2D, 3 for poststack, 4 for "
                        "prestack. But now is " +
                        std::to_string(ndim));
   }
@@ -215,32 +269,6 @@ inline uint64_t SegyRW::_need_size_b(size_t ndim) {
   }
 
   return need_size * sizeof(float);
-}
-
-inline bool SegyRW::NoOverlap(LineInfo &linfo, size_t s, size_t e) {
-  if (linfo.isline) {
-    return s > xl2ix(linfo.lend) || e <= xl2ix(linfo.lstart);
-  } else {
-    return s > of2io(linfo.lend) || e <= of2io(linfo.lstart);
-  }
-}
-
-// Use only if xs/xe and xinfo have overlapped parts
-inline void SegyRW::find_idx(std::array<size_t, 4> &idx, LineInfo &linfo,
-                             size_t xs, size_t xe) {
-  memset(&idx, 0, 4 * 4);
-  size_t start = linfo.isline ? xl2ix(linfo.lstart) : of2io(linfo.lstart);
-  size_t end = linfo.isline ? xl2ix(linfo.lend) + 1 : of2io(linfo.lend) + 1;
-  if (xs < start) {
-    idx[0] = start - xs;
-    xs = start;
-  }
-  if (xe > end) {
-    idx[1] = xe - end;
-    xe = end;
-  }
-  idx[2] = linfo.itstart + (xs - start);
-  idx[3] = idx[2] + (xe - xs);
 }
 
 void create_segy(const std::string &segyname, const float *src,

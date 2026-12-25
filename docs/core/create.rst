@@ -21,8 +21,12 @@ existing SEG-Y file and writing new sample values.
        "processed.sgy",
        "template.sgy",
        processed,
-       keylocs=[189, 193, 1, 1],
+       keylocs=dict(iline=189, xline=193),
    )
+
+``keylocs`` is a dict as for ``SegyNP``, with ``istep`` and ``xstep`` if they
+should not be found automatically.  A list has another meaning here than in ``SegyNP``:
+``[iline, xline, istep, xstep]``, or six items with ``offset`` and ``ostep``.
 
 For a raw float32 binary file, pass ``shape``:
 
@@ -33,7 +37,7 @@ For a raw float32 binary file, pass ``shape``:
        "template.sgy",
        "processed.dat",
        shape=(589, 762, 1001),
-       keylocs=[189, 193, 1, 1],
+       keylocs=dict(iline=189, xline=193),
    )
 
 For a sub-volume, pass the zero-based logical start:
@@ -44,7 +48,7 @@ For a sub-volume, pass the zero-based logical start:
        "sub.sgy",
        "template.sgy",
        sub,
-       keylocs=[189, 193, 1, 1],
+       keylocs=dict(iline=189, xline=193),
        start=[100, 40, 0],
    )
 
@@ -58,7 +62,7 @@ sample interval no longer matches the template, set ``strict=False`` and pass
        "output_1ms.sgy",
        "template_2ms.sgy",
        super_res_data,
-       keylocs=[189, 193, 1, 1],
+       keylocs=dict(iline=189, xline=193),
        strict=False,
        dt_new=1000,
    )
@@ -88,7 +92,7 @@ The ``textual`` argument can be:
        "processed.sgy",
        "template.sgy",
        processed,
-       keylocs=[189, 193, 1, 1],
+       keylocs=dict(iline=189, xline=193),
        textual=text_lines,
    )
 

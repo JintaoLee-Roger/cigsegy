@@ -10,9 +10,14 @@ import numpy as np
 from cigsegy.cpp import _CXX_SEGY
 from cigsegy.transform import get_transform_metrix, apply_transform
 from cigsegy.interp import arbitray_line
-from cigsegy import utils, plot, tools, createtool
+from cigsegy import utils, plot, tools, createtool, geometry
 import warnings
 from tqdm import tqdm
+
+
+_KEYLOCS = [
+    'iline', 'xline', 'offset', 'istep', 'xstep', 'ostep', 'xloc', 'yloc'
+]
 
 
 @dataclass
@@ -153,49 +158,43 @@ class ScanMixin:
         self._min = mi
         self._max = ma
 
-    def _scan(self, keylocs=None):
-        if keylocs is None:
-            keylocs = utils.guess(self._segy)
-        elif isinstance(keylocs, dict):
-            keylocs = utils.guess(self._segy, **keylocs)
-        else:
-            keylocs = utils.guess(self._segy, *keylocs)
-        self._segy.setLocations(*keylocs[:3])
-        self._segy.setSteps(*keylocs[3:6])
-        self._segy.setXYLocations(*keylocs[6:8])
-        ndim = 4 if keylocs[-1] is True else 3
-        self._segy.set_segy_type(ndim)
-        self._segy.scan()
+    def _scan(self, keylocs=None, ndim=None, or_traces=False):
+        """False if it is left as traces, see `geometry.scan`"""
+        if not geometry.scan(self._segy, keylocs, ndim, or_traces):
+            return False
         self._keylocs = self._segy.get_keylocs()
         self._metainfo = self._segy.get_metainfo()
+        if self._segy.nmisfit:
+            warnings.warn(
+                f"At least {self._segy.nmisfit} trace headers have inline or crossline "
+                "numbers that do not fit in with those around them")
         self._metainfo = {**self._keylocs, **self._metainfo}
         utils.post_process_meta(self._segy, self._metainfo, False)
         self._ndim = self._segy.ndim
         self._shape3 = self._segy.shape
         # self._lineinfo = self._segy.get_lineInfo() # TODO:
+        return True
 
     def _scan_unsorted(self, keylocs=None, keys=None, ndim=None):
+        given = geometry.read_keylocs(keylocs)
         if keys is not None:
             geom = tools.full_scan(self._segy, keys=keys)
-        elif keylocs is None:
-            raise ValueError(
-                "When 'as_unsorted' is True, either 'keylocs' must be set, or 'keys' must be provided."
-            )
         else:
-            if ndim is None:
-                is4d = None
-            else:
-                is4d = ndim == 4
-            if isinstance(keylocs, (list, tuple)):
-                geom = tools.full_scan(self._segy, *keylocs[:3], is4d=is4d)
-            else:
-                offset = keylocs.get('offset', 37)
-                geom = tools.full_scan(self._segy, keylocs['iline'],
-                                       keylocs['xline'], offset)
+            iline, xline = geometry.find_unsorted(self._segy, given)
+            given.update(iline=iline, xline=xline)
+            geom = tools.full_scan(self._segy, iline, xline, given['offset'] or 37,
+                                   is4d=None if ndim is None else ndim == 4)
+        if ndim is not None and ndim != len(geom['shape']):
+            raise RuntimeError(f"You set ndim as {ndim}, but the numbers of the traces make up {geom['shape']}") # yapf: disable
+        lost = self.ntrace - np.count_nonzero(geom['geom'] >= 0)
+        if lost:
+            warnings.warn(f"{lost} traces are not in the volume, as others are at the same position")
+        if keys is None:
+            self._segy.setLocations(iline, xline, given['offset'] or 37)
         self.update_geometry(geom['geom'])
-        self._parser_unsorted_infos(geom)
+        self._parser_unsorted_infos(geom, given)
 
-    def _parser_unsorted_infos(self, geom):
+    def _parser_unsorted_infos(self, geom, given):
         self._keylocs = self._segy.get_keylocs()
         self._metainfo = self._segy.get_metainfo()
 
@@ -209,6 +208,11 @@ class ScanMixin:
         if len(loc) == 3:
             self._keylocs['offset'] = loc[2]
             self._keylocs['ostep'] = geom['offset']['ostep']
+        xloc, yloc = given['xloc'], given['yloc']
+        if xloc is None or yloc is None:
+            xloc, yloc = geometry._guess_xy_locations(self._segy)
+        self._segy.setXYLocations(xloc, yloc)
+        self._keylocs.update(xloc=xloc, yloc=yloc)
 
         self._metainfo['ni'] = self._shape3[0]
         self._metainfo['start_iline'] = geom['iline']['min_iline']
@@ -221,6 +225,14 @@ class ScanMixin:
             self._metainfo['start_offset'] = geom['offset']['min_offset']
             self._metainfo['end_offset'] = geom['offset']['max_offset']
         self._metainfo['ndim'] = self._ndim
+        self._metainfo = {**self._keylocs, **self._metainfo}
+        try:  # the distance from line to line
+            self.update_trans_matrix()
+            size = np.linalg.norm(self._ix_to_xy_matrix[:2, :2], axis=0) * self._line_numbers()[1]
+            self._metainfo.update(di=round(float(size[0]), 4), dx=round(float(size[1]), 4))
+        except RuntimeError:
+            pass  # no coordinates
+        utils.post_process_meta(self._segy, self._metainfo, False)
 
 
 class GeometryMixin:
@@ -254,15 +266,62 @@ class GeometryMixin:
     def update_trans_matrix(self, xyic=None):
         if self.ndim == 2:
             raise RuntimeError("ndim is 2, unsupport this function")
-        if xyic is None:
+        least = 0.5 if xyic is None else 0  # headers have whole numbers
+        if xyic is None and self._unsorted:
+            xyic = self._positions_with_xy()
+        elif xyic is None and self._segy.ndim == 4:
+            xyic = self._positions_in_headers()
+        elif xyic is None:
             xyic = tools.get_lineInfo(self._segy, mode='geom')
             xyic = xyic[:, [2, 3, 0, 1]]
-        xyic = np.asarray(xyic)
+            if np.any(np.all(xyic[:, :2] == 0, axis=1)):  # at the ends of lines
+                xyic = self._positions_in_headers()
+        xyic = np.asarray(xyic, float)
+        there = np.any(xyic[:, :2] != 0, axis=1)
+        if there.any():  # some traces have no coordinates
+            xyic = xyic[there]
         xy = xyic[:, :2]
         ix = xyic[:, 2:]
+        length, width = np.linalg.svd(xy - xy.mean(0), compute_uv=False) / len(xy)**0.5
+        if length < least and np.ptp(ix, axis=0).any():
+            m = self._metainfo
+            raise RuntimeError(
+                f"The trace headers have no coordinates: x and y at {m['xloc']}, {m['yloc']} "
+                f"are {xy[0, 0]:g}, {xy[0, 1]:g} everywhere. If they are elsewhere, pass such as "
+                "keylocs=dict(xloc=73, yloc=77)")
         self._ix_to_xy_matrix = get_transform_metrix(ix, xy)
-        self._xy_to_ix_matrix = get_transform_metrix(xy, ix)
+        # along a straight line, x and y do not tell the inline and crossline
+        self._xy_to_ix_matrix = None if width < least else get_transform_metrix(xy, ix)
         self._trans_matrix = self._ix_to_xy_matrix
+
+    def _positions_in_headers(self, count=100):
+        """[x, y, iline, xline] of some traces, as the headers have them"""
+        m = self._metainfo
+        traces = np.unique(np.linspace(0, self.ntrace - 1, count).astype(np.int32))
+        keys = self._segy.get_trace_keys([m['xloc'], m['yloc'], m['iline'], m['xline']], [4] * 4, traces)
+        start, step = self._line_numbers()
+        index = (keys[:, 2:] - start) / step
+        good = (index >= 0) & (index < self._shape3[:2]) & (index % 1 == 0)
+        return keys[good.all(axis=1)]
+
+    def _positions_with_xy(self, count=500):
+        """[x, y, iline, xline] of traces from all over the volume, by the map of the traces"""
+        places = np.flatnonzero(self._geometry >= 0)
+        places = places[np.linspace(0, len(places) - 1, min(count, len(places))).astype(int)]
+        traces = self._geometry.reshape(-1)[places]
+        places = places[np.argsort(traces)]  # read in the order of the file
+        i, j = np.unravel_index(places, self._geometry.shape)[:2]
+        m = self._metainfo
+        xy = self._segy.get_trace_keys([m['xloc'], m['yloc']], [4, 4],
+                                       np.sort(traces).astype(np.int32))
+        return np.c_[xy, m['start_iline'] + i * m['istep'],
+                     m['start_xline'] + j * m['xstep']]
+
+    def _line_numbers(self):
+        """The first inline and crossline numbers, and the steps to the next ones"""
+        m = self._metainfo
+        return (np.array([m['start_iline'], m['start_xline']]),
+                np.array([m['istep'] or 1, m['xstep'] or 1]))
 
     def xy_to_ix(self, xy, zero_origin=True):
         """
@@ -273,19 +332,21 @@ class GeometryMixin:
         xy : np.ndarray
             The x/y array, shape is (n, 2)
         zero_origin : bool, optional
-            Whether the x/y is zero-based, by default True,
-            if is False, the x/y will be added by the min_x/min_y
+            by default True, the results are indices of the volume, from zero.
+            If False, they are the inline/crossline numbers in the trace headers
         """
         xy = np.array(xy)
         shape = xy.shape
         if xy.ndim == 1:
             xy = xy.reshape(1, -1)
-        if self._xy_to_ix_matrix is None:
+        if self._ix_to_xy_matrix is None:
             self.update_trans_matrix()
+        if self._xy_to_ix_matrix is None:
+            raise RuntimeError("All traces are on one straight line, so x and y do not tell the inline and crossline")
         ic = apply_transform(xy, self._xy_to_ix_matrix)
         if zero_origin:
-            ic[:, 0] -= self._metainfo['start_iline']
-            ic[:, 1] -= self._metainfo['start_xline']
+            start, step = self._line_numbers()
+            ic = (ic - start) / step
         return np.round(ic, 2).reshape(shape)
 
     def ix_to_xy(self, ix, zero_origin=True):
@@ -297,16 +358,16 @@ class GeometryMixin:
         ix : np.ndarray
             The inline/crossline array, shape is (n, 2)
         zero_origin : bool, optional
-            Whether the inline/crossline is zero-based, by default True,
-            if is False, the inline/crossline will be added by the min_inline/min_crossline
+            by default True, ix are indices of the volume, from zero.
+            If False, they are the inline/crossline numbers in the trace headers
         """
         ix = np.array(ix)
         shape = ix.shape
         if ix.ndim == 1:
             ix = ix.reshape(1, -1)
         if zero_origin:
-            ix[:, 0] += self._metainfo['start_iline']
-            ix[:, 1] += self._metainfo['start_xline']
+            start, step = self._line_numbers()
+            ix = start + ix * step
         if self._ix_to_xy_matrix is None:
             self.update_trans_matrix()
         return np.round(apply_transform(ix, self._ix_to_xy_matrix), 2).reshape(shape) # yapf: disable
@@ -473,18 +534,18 @@ class InterpMixin:
     def _process_points(self, points, ptype='auto'):
         assert self.ndim == 3, "The data is not 3D"
         points = np.array(points)
-        # HACK: Need optimize
+        start, step = self._line_numbers()
+        inside = lambda index: np.all((index >= 0) & (index <= np.array(self.shape[:2]) - 1))
         if ptype == 'auto':
-            if points.max() > 100000:
-                ptype = 'xy'
-            elif points[:, 0].max() >= self.shape[0] or points[:, 1].max() >= self.shape[1]: # yapf: disable
+            if inside(points):
+                ptype = 'zero'
+            elif inside((points - start) / step):
                 ptype = 'line'
             else:
-                ptype = 'zero'
+                ptype = 'xy'
 
         if ptype == 'line':
-            points[:, 0] -= self.iline_range[0]
-            points[:, 1] -= self.xline_range[0]
+            points = (points - start) / step
         elif ptype == 'xy':
             points = self.xy_to_ix(points)
 
@@ -720,10 +781,12 @@ class RWMixin:
                             indexing='ij')
         flat_coords = [grid.reshape(-1) for grid in grids]
 
-        if self._ignore or self._view_mode != 'unsorted':
+        if self._ignore:
             tidx = np.ravel_multi_index(flat_coords,
                                         self._data_shape()[:-1]).astype(
                                             np.int32)
+        elif self._view_mode != 'unsorted':
+            tidx = self._segy.find_traces(*flat_coords)
         else:
             if not self.is_create_geometry:
                 raise RuntimeError(
@@ -937,7 +1000,8 @@ class AccessMixin:
         if name in ['iline', 'xline', 'offset', 'coordx', 'coordy', 'itrace']:
             return self._SegyAccessor(self._segy, name, getattr(self, '_mode', 'r'))
 
-        return super().__getattr__(name)
+        # numpy functions that would read the whole file, such as `reshape`
+        raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
 
 
     def __setattr__(self, name: str, value) -> None:
@@ -947,6 +1011,66 @@ class AccessMixin:
             return
         else:
             super().__setattr__(name, value)
+
+    def headers(self, *names, traces=None) -> dict:
+        """
+        Read numbers of the trace headers, of all traces in the order of the
+        file. They are used to choose traces with numpy, such as a gather:
+
+        >>> d = SegyNP('gathers.sgy', ndim=2)
+        >>> h = d.headers('iline', 'xline', 'offset')
+        >>> idx = np.flatnonzero((h['iline'] == 120) & (h['xline'] == 300))
+        >>> idx = idx[np.argsort(h['offset'][idx])]
+        >>> gather = d[idx]
+
+        Parameters
+        ----------
+        names : str, int or tuple
+            'iline', 'xline', 'offset', 'coordx', 'coordy' (where they are in
+            this file), 'shot', 'channel', 'source', 'cdp', 'cdp_trace', 'sx',
+            'sy', 'rx', 'ry', 'cdpx', 'cdpy', 'scalar', or a byte such as 189,
+            or a byte with its size such as (233, 2)
+        traces : array of int
+            read these traces only
+
+        Returns
+        -------
+        dict
+            an array for each name. The coordinates are as they are in the
+            file, without their scalar
+        """
+        if not names:
+            raise ValueError("Which numbers? Such as headers('iline', 'xline', 'offset')")
+        found = self._segy.get_keylocs()
+        own = dict(iline='iline', xline='xline', offset='offset',
+                   coordx='xloc', coordy='yloc')
+        locs, sizes = [], []
+        for name in names:
+            if isinstance(name, str):
+                if name in own:
+                    loc = (self._keylocs or {}).get(own[name]) or found[own[name]]
+                elif name in utils.kHeaderNames:
+                    loc = utils.kHeaderNames[name]
+                else:
+                    raise ValueError(f"No header is called {name!r}: use one of "
+                                     f"{', '.join([*own, *utils.kHeaderNames])}, or a byte such as 189")
+                size = utils.kTraceHeaderHelp.get(loc, (None, 4))[1]
+            elif isinstance(name, tuple):
+                loc, size = name
+            else:
+                loc, size = name, utils.kTraceHeaderHelp.get(name, (None, 4))[1]
+            locs.append(int(loc))
+            sizes.append(int(size))
+        if traces is None:
+            keys = self._segy.get_trace_keys(locs, sizes, 0, self.ntrace)
+        else:
+            traces = np.asarray(traces)
+            if traces.dtype == bool:
+                traces = np.flatnonzero(traces)
+            keys = self._segy.get_trace_keys(
+                locs, sizes, np.ascontiguousarray(traces, dtype=np.int32).reshape(-1))
+        keys = np.asarray(keys).reshape(-1, len(locs))
+        return {name: keys[:, i].copy() for i, name in enumerate(names)}
 
     class _SegyAccessor:
         _HEADER_KEYLOCS = {
@@ -1158,9 +1282,40 @@ class AccessMixin:
 class InnerMixin:
     _segy: _CXX_SEGY.Pysegy
 
-    def __array__(self):
+    def __array__(self, dtype=None, copy=None):
         """To support np.array(SegyNP(xxx))"""
-        return self.to_numpy()
+        if copy is False:
+            raise ValueError("The data of a SEG-Y file has to be read, "
+                             "it cannot be used without a copy")
+        d = self.to_numpy()
+        return d if dtype is None else d.astype(dtype, copy=False)
+
+    def __getstate__(self):
+        """
+        To support pickle, such as for the workers of a DataLoader: the file is
+        opened again there, without scanning it again
+        """
+        state = self.__dict__.copy()
+        segy = state.pop('_segy')
+        state['_scan_args'] = None
+        if self._shape3 is not None and segy.is_scanned:
+            keys = segy.get_keylocs()
+            state['_scan_args'] = ([keys[k] for k in _KEYLOCS], segy.ndim)
+        return state
+
+    def __setstate__(self, state):
+        state = dict(state)
+        scan = state.pop('_scan_args')
+        self.__dict__.update(state)
+        self._segy = _CXX_SEGY.Pysegy(str(self._fname), self._mode == 'rw')
+        self._segy.show_progress(False)
+        if scan is not None:
+            keys, ndim = scan
+            self._segy.setLocations(*keys[:3])
+            self._segy.setSteps(*keys[3:6])
+            self._segy.setXYLocations(*keys[6:8])
+            self._segy.set_segy_type(ndim)
+            self._segy.scan()
 
     def __getitem__(self, slices) -> np.ndarray:
         visible_index = self._normalize_key(slices)
@@ -1197,7 +1352,7 @@ class InnerMixin:
             return self.max()
         elif func is np.save:
             fpath, obj = args
-            np.save(fpath, self.__array__())
+            np.save(fpath, self.to_numpy())
             return
         raise NotImplementedError(
             f"Function {func} is not implemented for SegyNP")
@@ -1222,6 +1377,35 @@ class InnerMixin:
 
 class SegyNP(InnerMixin, RWMixin, InterpMixin, PlotMixin, GeometryMixin,
              ScanMixin, CheckMixin, AccessMixin, SegyCMixin):
+    """
+    A SEG-Y file that is used like a numpy array
+
+    A poststack volume is found by its trace headers and has the shape
+    (n_inline, n_xline, n_time). Prestack data and files without such numbers
+    are opened as single traces, (n_trace, n_time), if nothing is given. What is
+    given is followed, or it is an error. `cigsegy.inspect` tells what a file is.
+
+    Parameters
+    ----------
+    filename : str
+        the SEG-Y file
+    keylocs : dict or list
+        where the numbers are in the trace header, such as
+        `dict(iline=9, xline=21)`. Names: iline, xline, offset, istep, xstep,
+        ostep, xloc, yloc. A list has them in this order
+    mode : str
+        'r', or 'rw' to change the file
+    ndim : int
+        2 for single traces, 3 for a volume, or 4 for a regular grid of
+        prestack data (n_inline, n_xline, n_offset, n_time)
+    shape_hint : tuple
+        the shape of a regular file, then nothing is scanned
+    as_unsorted : bool
+        the traces are in any order: read all headers to find their positions
+    keys : np.ndarray
+        your own position of each trace, (n_trace, 2) for inline and crossline
+        numbers, or (n_trace, 3) with a number for the third dimension
+    """
     _VALID_VIEW_MODES = {'scan', 'lazy', '2d', 'unsorted'}
 
     def __init__(self,
@@ -1280,7 +1464,7 @@ class SegyNP(InnerMixin, RWMixin, InterpMixin, PlotMixin, GeometryMixin,
         self._T = False
 
         self._view_mode = self._resolve_view_mode(view_mode, ndim, shape_hint,
-                                                  as_unsorted)
+                                                  as_unsorted, keys)
         self._unsorted = self._view_mode == 'unsorted'
 
         if shape_hint is not None:
@@ -1301,19 +1485,12 @@ class SegyNP(InnerMixin, RWMixin, InterpMixin, PlotMixin, GeometryMixin,
         elif self._view_mode == 'unsorted':
             self._scan_unsorted(keylocs, keys, ndim)
         elif self._view_mode == 'scan':
-            try:
-                self._scan(keylocs)
-            except Exception as e:
-                if ndim in (None, 2):
-                    self._init_as_2d(str(e))
-                else:
-                    raise RuntimeError(f"{str(e)}\n This SEG-Y file may be unsorted, you can pass `as_unsorted` to view it as unsorted file, but it may be slow") from e # yapf: disable
-            if ndim is not None and self.ndim != ndim:
-                raise RuntimeError(f"You set ndim as {ndim}, but the SEG-Y file's ndim is {self.ndim}") # yapf: disable
+            if not self._scan(keylocs, ndim, or_traces=True):
+                self._init_as_2d()
         else:
             self._init_as_2d()
 
-    def _resolve_view_mode(self, view_mode, ndim, shape_hint, as_unsorted):
+    def _resolve_view_mode(self, view_mode, ndim, shape_hint, as_unsorted, keys):
         if view_mode is not None:
             if view_mode not in self._VALID_VIEW_MODES:
                 raise ValueError(
@@ -1325,7 +1502,7 @@ class SegyNP(InnerMixin, RWMixin, InterpMixin, PlotMixin, GeometryMixin,
                 )
             resolved = view_mode
         else:
-            if as_unsorted:
+            if as_unsorted or keys is not None:
                 resolved = 'unsorted'
             elif shape_hint is not None:
                 resolved = 'lazy'
@@ -1340,11 +1517,7 @@ class SegyNP(InnerMixin, RWMixin, InterpMixin, PlotMixin, GeometryMixin,
 
         return resolved
 
-    def _init_as_2d(self, reason: str = None):
-        if reason:
-            warnings.warn(
-                f"Failed to create 3D/4D geometry, fallback to 2D trace view: {reason}"
-            )
+    def _init_as_2d(self):
         self._ndim = 2
         self._shape3 = None
         self._metainfo = utils.make_2d_meta(self._segy)
@@ -1392,7 +1565,14 @@ class SegyNP(InnerMixin, RWMixin, InterpMixin, PlotMixin, GeometryMixin,
         """
         the data type of the data, always be np.float32
         """
-        return np.float32
+        return np.dtype(np.float32)
+
+    @property
+    def size(self) -> int:
+        """
+        Number of samples of the data
+        """
+        return int(np.prod(self.shape, dtype=np.int64))
 
     @property
     def nt(self) -> int:

@@ -16,6 +16,7 @@ import warnings
 import numpy as np
 from cigsegy.cpp import _CXX_SEGY
 from cigsegy.constinfo import kBinaryHeaderHelp, kTraceHeaderHelp
+from cigsegy import geometry
 from cigsegy.tools import get_metaInfo
 from cigsegy import utils, createtool
 
@@ -87,6 +88,7 @@ def metaInfo(
     is4d: bool = None,
     apply_scalar: bool = True,
     printtext: bool = True,
+    keylocs=None,
 ):
     """
     Print meta info of `segy_name` by default.
@@ -106,11 +108,15 @@ def metaInfo(
         cdp x (real world) value location in trace header
     yloc : int
         cdp y (real world) value location in trace header
+    is4d : bool
+        True for the regular grid of prestack data
     printtext : bool
         if True, print meta info and return None. If False, return the formatted meta-info string.
+    keylocs : dict or list
+        the locations and steps together, as for `SegyNP`
     """
 
-    meta = get_metaInfo(segy_name, iline, xline, offset, istep, xstep, ostep, xloc, yloc, is4d=is4d, apply_scalar=apply_scalar) # yapf: disable
+    meta = get_metaInfo(segy_name, iline, xline, offset, istep, xstep, ostep, xloc, yloc, is4d=is4d, apply_scalar=apply_scalar, keylocs=keylocs) # yapf: disable
     out = utils.parse_metainfo(meta)
     if printtext:
         print(out)
@@ -128,6 +134,7 @@ def fromfile(
     ostep: int = None,
     *,
     is4d: bool = None,
+    keylocs=None,
 ) -> np.ndarray:
     """
     reading from a segy file.
@@ -144,32 +151,28 @@ def fromfile(
         the step of inline numbers
     xstep : int
         the step of crossline numbers
+    is4d : bool
+        True for the regular grid of prestack data
+    keylocs : dict or list
+        the locations and steps together, as for `SegyNP`
     
     Returns
     -------
     numpy.ndarray :
-        shape as (n-inline, n-crossline, n-time)
+        shape as (n-inline, n-crossline, n-time), with is4d=True
+        (n-inline, n-crossline, n-offset, n-time). If nothing is given and the
+        file is no poststack volume: (n-trace, n-time)
     """
-    [iline, xline, offset, istep, xstep, ostep, xloc, yloc, _is4d] = utils.guess(segy_name, iline, xline, offset, istep, xstep, ostep, 181, 185) # yapf: disable
-
-    if is4d is None:
-        is4d = _is4d
-
-    if isinstance(segy_name, _CXX_SEGY.Pysegy):
-        segy = segy_name
-    else:
-        segy = _CXX_SEGY.Pysegy(str(segy_name))
-
-    segy.setLocations(iline, xline, offset)
-    segy.setSteps(istep, xstep, ostep)
-    ndim = 4 if is4d else 3
-    segy.set_segy_type(ndim)
-    segy.scan()
-    d = segy.read()
-
-    if not isinstance(segy_name, _CXX_SEGY.Pysegy):
-        segy.close()
-    return d
+    segy, need_close, shape = _prepare_segy_for_stream_export(
+        segy_name, iline, xline, offset, istep, xstep, ostep, is4d=is4d,
+        keylocs=keylocs)
+    try:
+        if len(shape) == 2:
+            return segy.collect(0, shape[0], 0, shape[1])
+        return segy.read()
+    finally:
+        if need_close:
+            segy.close()
 
 
 def collect(
@@ -264,6 +267,7 @@ def _prepare_segy_for_stream_export(
     *,
     is4d: bool = None,
     as2d: bool = False,
+    keylocs=None,
 ):
     if isinstance(segy_name, _CXX_SEGY.Pysegy):
         segy = segy_name
@@ -276,15 +280,12 @@ def _prepare_segy_for_stream_export(
         if as2d:
             return segy, need_close, (int(segy.ntrace), int(segy.nt))
 
-        [iline, xline, offset, istep, xstep, ostep, xloc, yloc, _is4d] = utils.guess(segy, iline, xline, offset, istep, xstep, ostep, 181, 185) # yapf: disable
-        if is4d is None:
-            is4d = _is4d
-        segy.setLocations(iline, xline, offset)
-        segy.setSteps(istep, xstep, ostep)
-        ndim = 4 if is4d else 3
-        segy.set_segy_type(ndim)
-        segy.scan()
-        return segy, need_close, tuple(int(v) for v in segy.shape)
+        ndim = None if is4d is None else 4 if is4d else 3
+        if geometry.scan(segy, keylocs, ndim, or_traces=True, iline=iline,
+                         xline=xline, offset=offset, istep=istep, xstep=xstep,
+                         ostep=ostep):
+            return segy, need_close, tuple(int(v) for v in segy.shape)
+        return segy, need_close, (int(segy.ntrace), int(segy.nt))
     except Exception:
         if need_close:
             segy.close()
@@ -303,6 +304,7 @@ def tofile(
     *,
     is4d: bool = None,
     as2d: bool = False,
+    keylocs=None,
 ) -> None:
     """
     Stream SEG-Y samples to a raw binary file.
@@ -329,7 +331,7 @@ def tofile(
         if True, just remove the header and convert data to IEEE 32 in litte endian
     """
     out_name = os.fspath(out_name)
-    segy, need_close, _ = _prepare_segy_for_stream_export(
+    segy, need_close, shape = _prepare_segy_for_stream_export(
         segy_name,
         iline,
         xline,
@@ -339,9 +341,10 @@ def tofile(
         ostep,
         is4d=is4d,
         as2d=as2d,
+        keylocs=keylocs,
     )
     try:
-        segy.tofile(out_name, as2d)
+        segy.tofile(out_name, as2d or len(shape) == 2)
     finally:
         if need_close:
             segy.close()
@@ -359,6 +362,7 @@ def to_npy(
     *,
     is4d: bool = None,
     as2d: bool = False,
+    keylocs=None,
 ) -> tuple:
     """
     Stream SEG-Y samples directly to a NumPy ``.npy`` file.
@@ -383,6 +387,7 @@ def to_npy(
         ostep,
         is4d=is4d,
         as2d=as2d,
+        keylocs=keylocs,
     )
     try:
         mmap = np.lib.format.open_memmap(
@@ -395,7 +400,7 @@ def to_npy(
         mmap.flush()
         del mmap
         gc.collect()
-        segy.tofile(out_name, as2d, payload_offset)
+        segy.tofile(out_name, as2d or len(shape) == 2, payload_offset)
         return shape
     finally:
         if need_close:
@@ -409,7 +414,7 @@ def create_by_sharing_header(
     shape: tuple = None,
     *,
     start: list = None,
-    keylocs: list = None,
+    keylocs=None,
     is4d: bool = None,
     as2d: bool = False,
     textual: str = "",
@@ -434,8 +439,9 @@ def create_by_sharing_header(
         shape of the data, only used when src is a path of a binary file
     start : list
         start of the geometry
-    keylocs : list
-        key locations, [iline, xline, istep, xstep], or [iline, xline, offset, istep, xstep, ostep]
+    keylocs : dict or list
+        key locations and steps, such as dict(iline=189, xline=193) as for `SegyNP`.
+        A list is [iline, xline, istep, xstep], or [iline, xline, offset, istep, xstep, ostep]
     is4d : bool
         if True, the data is 4D, otherwise 3D
     as2d : bool
@@ -477,26 +483,16 @@ def create_by_sharing_header(
                                               start_time_from_zero, dt_new)
             return
 
-        if keylocs is not None and len(keylocs) not in (4, 6):
-            raise ValueError("`keylocs` must contain 4 or 6 items")
+        if keylocs is not None and not isinstance(keylocs, dict):
+            if len(keylocs) not in (4, 6):
+                raise ValueError("a list of `keylocs` must contain 4 or 6 items, or pass a dict")
+            names = ('iline', 'xline', 'offset', 'istep', 'xstep', 'ostep')
+            if len(keylocs) == 4:
+                names = ('iline', 'xline', 'istep', 'xstep')
+            keylocs = dict(zip(names, keylocs))
 
-        _is4d = False
-        if keylocs is None:
-            iline, xline, offset, istep, xstep, ostep = [None] * 6
-        elif len(keylocs) == 4:
-            iline, xline, istep, xstep = keylocs
-            offset, ostep = None, None
-        else:
-            iline, xline, offset, istep, xstep, ostep = keylocs
-
-        [iline, xline, offset, istep, xstep, ostep, xloc, yloc, _is4d] = utils.guess(segy, iline, xline, offset, istep, xstep, ostep, 181, 185) # yapf: disable
-        if is4d is None:
-            is4d = _is4d
-        segy.setLocations(iline, xline, offset)
-        segy.setSteps(istep, xstep, ostep)
-        ndim = 4 if is4d else 3
-        segy.set_segy_type(ndim)
-        segy.scan()
+        geometry.scan(segy, keylocs,
+                      ndim=None if is4d is None else 4 if is4d else 3)
 
         if isinstance(src, np.ndarray):
             src = np.ascontiguousarray(src, dtype=np.float32)

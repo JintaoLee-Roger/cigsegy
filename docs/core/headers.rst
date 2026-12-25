@@ -106,6 +106,13 @@ Read a decoded trace header:
    trace0 = cigsegy.tools.read_header("input.sgy", type="th", n=0, printstr=False)
    print(trace0[189])  # inline, if byte 189 is used by this file
 
+Read numbers of all traces by name:
+
+.. code-block:: python
+
+   h = cigsegy.SegyNP("input.sgy", ndim=2).headers("shot", "offset", "cdpx", "cdpy")
+   print(h["offset"])
+
 Read selected trace header keys for many traces:
 
 .. code-block:: python
@@ -140,5 +147,6 @@ For a regular 3D post-stack file, common locations are:
 
 For a 4D/pre-stack file, add an offset field, often byte 37.
 
-These are conventions, not guarantees.  Always confirm with ``textual_header``,
-``plot_trace_keys``, or a metadata scan when the file is unfamiliar.
+These are conventions, not guarantees.  Always confirm with
+``cigsegy.inspect``, ``textual_header`` or ``plot_trace_keys`` when the file is
+unfamiliar.

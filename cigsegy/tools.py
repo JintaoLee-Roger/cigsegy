@@ -6,7 +6,7 @@
 from typing import Dict, List, Tuple
 import numpy as np
 from cigsegy.cpp._CXX_SEGY import Pysegy
-from cigsegy import utils
+from cigsegy import utils, geometry
 import warnings
 
 
@@ -72,6 +72,7 @@ def get_metaInfo(
     *,
     is4d: bool = None,
     apply_scalar: bool = False,
+    keylocs=None,
 ) -> Dict:
     """
     get metainfo dict of `segyname` file
@@ -92,8 +93,13 @@ def get_metaInfo(
         x (real world) value location in trace header
     yloc : int
         y (real world) value location in trace header
+    is4d : bool
+        True for the regular grid of prestack data. If nothing is given, only
+        the traces of prestack data are counted, as `SegyNP` opens it
     apply_scalar : bool
         apply scalar to 'i-interval' and 'x-interval'
+    keylocs : dict or list
+        the locations and steps together, as for `SegyNP`
 
     Returns
     -------
@@ -108,24 +114,13 @@ def get_metaInfo(
         need_close = True
 
     try:
-        [iline, xline, offset, istep, xstep, ostep, xloc, yloc, _is4d] = utils.guess(segy, iline, xline, offset, istep, xstep, ostep, xloc, yloc) # yapf: disable
-        if is4d is None:
-            is4d = _is4d
-        segy.setLocations(iline, xline, offset)
-        segy.setSteps(istep, xstep, ostep)
-        segy.setXYLocations(xloc, yloc)
-        ndim = 4 if is4d else 3
-        segy.set_segy_type(ndim)
-        segy.scan()
-        keys = segy.get_keylocs()
-        meta = segy.get_metainfo()
-        meta = {**keys, **meta}
+        ndim = None if is4d is None else 4 if is4d else 3
+        if not geometry.scan(segy, keylocs, ndim, or_traces=True, iline=iline,
+                             xline=xline, offset=offset, istep=istep,
+                             xstep=xstep, ostep=ostep, xloc=xloc, yloc=yloc):
+            return utils.make_2d_meta(segy, xloc, yloc)
+        meta = {**segy.get_keylocs(), **segy.get_metainfo()}
         return utils.post_process_meta(segy, meta, apply_scalar)
-    except Exception as exc:
-        warnings.warn(
-            f"Failed to scan SEG-Y geometry as 3D/4D, fallback to 2D metadata: {exc}"
-        )
-        return utils.make_2d_meta(segy, xloc, yloc)
     finally:
         if need_close:
             segy.close()
@@ -142,22 +137,26 @@ def get_lineInfo(
     xloc: int = None,
     yloc: int = None,
     mode: str = 'raw',
+    *,
+    keylocs=None,
 ):
     """
     mode can be one of ['raw', 'geom']
+
+    keylocs has the locations and steps together, as for `SegyNP`
     """
     if isinstance(fname, Pysegy):
         segy = fname
     else:
         segy = Pysegy(str(fname))
 
-    [iline, xline, offset, istep, xstep, ostep, xloc, yloc, is4d] = utils.guess(segy, iline, xline, offset, istep, xstep, ostep, xloc, yloc) # yapf: disable
-    segy.setLocations(iline, xline, offset)
-    segy.setSteps(istep, xstep, ostep)
-    segy.setXYLocations(xloc, yloc)
-    ndim = 4 if is4d else 3
-    segy.set_segy_type(ndim)
-    segy.scan()
+    given = geometry.read_keylocs(keylocs, iline=iline, xline=xline,
+                                  offset=offset, istep=istep, xstep=xstep,
+                                  ostep=ostep, xloc=xloc, yloc=yloc)
+    # an open file that is scanned stays as it is
+    if not segy.is_scanned or any(v is not None for v in given.values()):
+        geometry.scan(segy, given)
+    xloc, yloc = (segy.get_keylocs()[k] for k in ('xloc', 'yloc'))
     lineinfo = segy.get_lineInfo()
     ndim = segy.ndim
 
@@ -260,6 +259,11 @@ def full_scan(fname: str,
         if (xe - xb) % xstep != 0:
             raise RuntimeError("can not create geomtry (error when determine xline/xstep)") # yapf: disable
 
+        if is4d is None:
+            # one trace for each position: the offset is no dimension
+            line = (keys[:, 0].astype(np.int64) << 32) + keys[:, 1]
+            if np.unique(line).size > 0.9 * len(line):
+                is4d = False
         if is4d is None or is4d == True:
             is4d = True
             ob = keys[:, 2].min()
@@ -282,6 +286,12 @@ def full_scan(fname: str,
 
         ni = int((ie - ib) // istep + 1)
         nx = int((xe - xb) // xstep + 1)
+        size = ni * nx * (no if is4d else 1)
+        if size > max(10**8, 100 * len(keys)):
+            raise RuntimeError(
+                f"The numbers go from {ib} to {ie} (step {istep}) and from {xb} to {xe} "
+                f"(step {xstep}), this is far more than {len(keys)} traces: these are no "
+                "inline and crossline numbers, or some headers are damaged")
         nt = segy.nt
         location = [iline, xline, offset] if is4d else [iline, xline]
         shape = [ni, nx, no, nt] if is4d else [ni, nx, nt]

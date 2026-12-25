@@ -76,9 +76,11 @@ from .cpp._CXX_SEGY import Pysegy
 from .deprecated import *
 from .factories import *
 from .segynp import SegyNP
+from .geometry import inspect
 from . import plot
 from . import tools
 from . import utils
+from . import geometry
 from . import interp
 from . import transform
 from . import constinfo

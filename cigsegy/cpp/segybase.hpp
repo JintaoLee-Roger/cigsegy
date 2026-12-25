@@ -43,16 +43,17 @@ struct MetaInfo {
   int dformat = 0;
 
   size_t start_time = 0;
-  size_t start_iline = 0;
-  size_t end_iline = 0;
-  size_t start_xline = 0;
-  size_t end_xline = 0;
-  size_t start_offset = 0;
-  size_t end_offset = 0;
+  int64_t start_iline = 0; // line numbers can be negative
+  int64_t end_iline = 0;
+  int64_t start_xline = 0;
+  int64_t end_xline = 0;
+  int64_t start_offset = 0;
+  int64_t end_offset = 0;
 
   int trace_sorting_code = 0;
   size_t esize = 4;
   float fillNoValue = 0;
+  size_t trace_start = kTraceHeaderStart; // after the extended textual headers
 };
 
 class SegyBase {
@@ -70,6 +71,24 @@ public:
     }
     if (m_src.is_mapped()) {
       m_src.unmap();
+    }
+    m_data_ptr = nullptr;
+  }
+
+  // Everything that reads headers or traces from Python goes through this
+  void check_trace(size_t n, size_t loc = 1) const {
+    check_open();
+    if (n >= m_meta.ntrace) {
+      throw std::out_of_range("Index out of bound. Index: " +
+                              std::to_string(n));
+    }
+    if (loc < 1 || loc > kTraceHeaderSize - 1) {
+      throw std::out_of_range("Location out of bound: " + std::to_string(loc));
+    }
+  }
+  void check_open() const {
+    if (m_data_ptr == nullptr) {
+      throw std::runtime_error("The SEG-Y file is closed");
     }
   }
 
@@ -169,7 +188,7 @@ protected:
     return m_data_ptr + kTextualHeaderSize;
   }
   inline const char *trheader(size_t n) const {
-    return m_data_ptr + kTraceHeaderStart + n * m_meta.tracesize;
+    return m_data_ptr + m_meta.trace_start + n * m_meta.tracesize;
   }
   inline const char *trDataStart(size_t n, size_t tbeg = 0) const {
     return trheader(n) + kTraceHeaderSize + tbeg * m_meta.esize;
@@ -177,7 +196,7 @@ protected:
 
   inline char *bwheader() { return m_sink.data() + kTextualHeaderSize; }
   inline char *twheader(size_t n) {
-    return m_sink.data() + kTraceHeaderStart + n * m_meta.tracesize;
+    return m_sink.data() + m_meta.trace_start + n * m_meta.tracesize;
   }
   inline char *twDataStart(size_t n, size_t tbeg = 0) {
     return twheader(n) + kTraceHeaderSize + tbeg * m_meta.esize;
@@ -223,7 +242,6 @@ inline void SegyBase::setSteps(int istep, int xstep, int ostep) {
 
 inline std::string SegyBase::textual_header(char coding) {
   const char *src = m_data_ptr;
-  char out[kTextualHeaderSize + kTextualRows];
   bool isEBCDIC = true;
   if (coding == 'a') {
     isEBCDIC = false;
@@ -232,21 +250,19 @@ inline std::string SegyBase::textual_header(char coding) {
   } else {
     throw std::invalid_argument("Only support 'a' and 'u'");
   }
-  for (size_t iRow = 0; iRow < kTextualRows; iRow++) {
-    size_t offset = iRow * kTextualColumns;
-    for (size_t iCol = 0; iCol < kTextualColumns; iCol++) {
-      if (isEBCDIC) {
-        out[iCol + offset + iRow] = getASCIIfromEBCDIC(src[iCol + offset]);
-      } else {
-        out[iCol + offset + iRow] = src[iCol + offset];
-      }
-    }
-    if (iRow < kTextualRows - 1) {
-      out[(iRow + 1) * (kTextualColumns + 1) - 1] = '\n';
-    }
-  }
 
-  return std::string(out);
+  std::string out;
+  out.reserve(kTextualHeaderSize + kTextualRows);
+  for (size_t i = 0; i < kTextualHeaderSize; i++) {
+    if (i > 0 && i % kTextualColumns == 0) {
+      out += '\n';
+    }
+    char c = isEBCDIC ? getASCIIfromEBCDIC(src[i]) : src[i];
+    // anything that is not ASCII text cannot be decoded in Python
+    bool text = (c >= 32 && c < 127) || c == '\n' || c == '\r' || c == '\t';
+    out += text ? c : ' ';
+  }
+  return out;
 }
 
 inline int16_t SegyBase::bkeyi2(size_t loc) {
@@ -393,22 +409,32 @@ inline void check_write(bool w) {
 
 inline void SegyBase::set_bkeyi2(size_t loc, int16_t val) {
   check_write(m_w);
+  check_open();
+  if (loc < 1 || loc + 1 > kBinaryHeaderSize) {
+    throw std::out_of_range("Location out of bound: " + std::to_string(loc));
+  }
   *reinterpret_cast<int16_t *>(bwheader() + loc - 1) =
       swap_endian<int16_t>(val);
 }
 inline void SegyBase::set_bkeyi4(size_t loc, int32_t val) {
   check_write(m_w);
+  check_open();
+  if (loc < 1 || loc + 3 > kBinaryHeaderSize) {
+    throw std::out_of_range("Location out of bound: " + std::to_string(loc));
+  }
   *reinterpret_cast<int32_t *>(bwheader() + loc - 1) =
       swap_endian<int32_t>(val);
 }
 
 inline void SegyBase::set_keyi2(size_t n, size_t loc, int16_t val) {
   check_write(m_w);
+  check_trace(n, loc);
   *reinterpret_cast<int16_t *>(twheader(n) + loc - 1) =
       swap_endian<int16_t>(val);
 }
 inline void SegyBase::set_keyi4(size_t n, size_t loc, int32_t val) {
   check_write(m_w);
+  check_trace(n, loc);
   *reinterpret_cast<int32_t *>(twheader(n) + loc - 1) =
       swap_endian<int32_t>(val);
 }

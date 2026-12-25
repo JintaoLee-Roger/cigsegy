@@ -31,7 +31,7 @@ Scan geometry metadata:
 .. code-block:: bash
 
    cigsegy meta input.sgy
-   cigsegy meta gather.sgy
+   cigsegy meta gather.sgy --is4d
 
 If the inferred geometry is wrong or ambiguous, pass the known header fields:
 
@@ -53,7 +53,7 @@ Read a regular SEG-Y volume into NumPy:
 .. code-block:: bash
 
    cigsegy fromfile input.sgy volume.npy
-   cigsegy fromfile gather.sgy gathers.npy
+   cigsegy fromfile gather.sgy gathers.npy --is4d
 
 ``fromfile`` materializes the volume in memory before saving it.  For data that
 is too large for RAM, stream directly to ``.npy``:
@@ -61,7 +61,7 @@ is too large for RAM, stream directly to ``.npy``:
 .. code-block:: bash
 
    cigsegy to-npy input.sgy volume.npy
-   cigsegy to-npy gather.sgy gathers.npy
+   cigsegy to-npy gather.sgy gathers.npy --is4d
 
 Explicit geometry is still available when needed:
 

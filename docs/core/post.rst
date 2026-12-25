@@ -73,11 +73,12 @@ Read Samples
    data = cigsegy.fromfile("poststack.sgy")
    print(data.shape)  # (n_inline, n_xline, n_sample)
 
-For prestack data, try the same automatic path first:
+Pre-stack data, and files that are no volume, are read as ``(n_trace,
+n_sample)``.  For the regular grid of pre-stack data:
 
 .. code-block:: python
 
-   gathers = cigsegy.fromfile("prestack.sgy")
+   gathers = cigsegy.fromfile("prestack.sgy", is4d=True)
    print(gathers.shape)  # (n_inline, n_xline, n_offset, n_sample)
 
 If the geometry needs explicit fields:
@@ -85,6 +86,7 @@ If the geometry needs explicit fields:
 .. code-block:: python
 
    data = cigsegy.fromfile("poststack.sgy", iline=189, xline=193)
+   data = cigsegy.fromfile("poststack.sgy", keylocs=dict(iline=189, xline=193))
    gathers = cigsegy.fromfile(
        "prestack.sgy",
        iline=189,

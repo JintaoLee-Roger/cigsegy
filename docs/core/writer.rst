@@ -31,6 +31,9 @@ template is ambiguous or uses non-standard header fields.
 
    b.keylocs(iline=189, xline=193)
 
+The steps of the line numbers are found automatically.  Pass ``istep`` and
+``xstep`` only to override them.
+
 
 Whole Volume
 ------------

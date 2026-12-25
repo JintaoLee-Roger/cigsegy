@@ -7,6 +7,29 @@ v1.2.1
 --------
 
 - Added a parameters ``indices`` to ``get_trace_keys`` and ``collect`` functions to support the user-defined trace indices.
+- Damaged trace headers no longer crash Python or put traces in the wrong place. A single trace whose inline or crossline number does not fit in with those around it is read where it belongs, and a warning tells about it.
+- Lines may begin and end anywhere, have gaps, or have traces twice; line numbers may be negative or go down. All ways to read, write and cut give the same result.
+- The locations of the inline and crossline numbers are found in more files: small surveys, falling or negative numbers, files sorted by crossline, 2-byte numbers, CDP gathers (21/25), regular shot gathers (such as 9/1 and 13/37), and prestack gathers without a regular offset. Only a few headers are read for it.
+- Opening large files with irregular lines is much faster.
+- Extended textual headers, traces with more than 32767 samples, files without a sample interval, and files filled up with empty traces can be read.
+- ``SegyNP`` works better with numpy and PyTorch: ``np.asarray(d, dtype=...)``, ``d.size``, ``d.dtype`` is a ``np.dtype``, and it can be pickled, such as for the workers of a ``DataLoader``.
+- ``fast_read=True`` gives the same slices as the normal way.
+- ``cigsegy.inspect`` tells what a file is, why a place in the trace header is not taken, and how to open the file.
+- What you give (``keylocs``, ``ndim``) is followed, or it is an error that tells why. Before, wrong places or a wrong name silently gave a 2D view.
+- **Changed:** prestack data is opened as single traces, ``(n_trace, n_time)``, unless ``keylocs``, ``ndim=3`` / ``ndim=4`` or ``is4d`` asks for the regular grid. It opens at once, and no trace is left out. The same holds for ``fromfile``, ``tofile``, ``to_npy`` and ``metaInfo``. Files where less than 10% of the grid has a trace are no volume, too.
+- ``SegyNP.headers('shot', 'offset', 189)`` reads numbers of all traces by name or byte, to choose traces with numpy.
+- ``as_unsorted=True`` finds the inline and crossline numbers by itself, and ``keys=`` puts the traces where you want them.
+- ``fromfile``, ``tofile``, ``to_npy``, ``metaInfo``, ``get_metaInfo`` and ``get_lineInfo`` accept ``keylocs``, as ``SegyNP`` does.
+- IBM floats are converted much faster, with the same values.
+- ``ix_to_xy`` and ``xy_to_ix`` work for files opened with ``as_unsorted=True`` or ``keys=``, and for 4D data. For unsorted files, the distances ``di`` and ``dx`` are known, too.
+- Without coordinates in the trace headers, ``ix_to_xy`` and ``xy_to_ix`` raise an error instead of giving meaningless numbers. Single traces without coordinates are left out.
+- ``create_by_sharing_header`` accepts ``keylocs`` as a dict, too. The meaning of a list has not changed.
+- Fixed: ``SegyWriter.keylocs(iline=189, xline=193)`` took the steps as 1 and left out traces when the line numbers of the template go by 2 or more. Steps that are not given are found automatically now.
+- Fixed: ``ix_to_xy`` and ``xy_to_ix`` with indices (the default) were wrong when the line numbers go by 2 or more, or fall.
+- Fixed: ``xy_to_ix`` was wrong by hundreds of lines for very large coordinates (about 1e9, such as those stored 100 times larger).
+- Fixed: ``arbitrary_line`` accepts line numbers (``ptype='line'``) again, and ``ptype='auto'`` recognises coordinates smaller than 100000.
+- Fixed: the places of ``x/y`` in prestack data. The shot position was taken for the position of the gather when the first traces belong to one gather.
+- Packages for Python 3.9 to 3.14, and for macOS on Intel, too. Python 3.9 or newer is needed.
 
 
 v1.2.0

@@ -16,7 +16,7 @@ from typing import Any, Iterable
 
 import numpy as np
 
-from . import utils
+from . import geometry
 from .cpp import _CXX_SEGY
 from .createtool import assemble_metainfo, generate_textual
 from .factories import create_by_sharing_header
@@ -68,7 +68,7 @@ class _WriterConfig:
     x_step: int = 1
     y_step: int = 1
     geometry: dict[str, Any] | None = None
-    keylocs_value: list[int] | None = None
+    keylocs_value: dict[str, int] | None = None
     is4d: bool | None = None
     as2d: bool = False
     strict_value: bool = True
@@ -303,23 +303,18 @@ class SegyWriter:
         iline: int | None = None,
         xline: int | None = None,
         offset: int | None = None,
-        istep: int = 1,
-        xstep: int = 1,
-        ostep: int = 1,
+        istep: int | None = None,
+        xstep: int | None = None,
+        ostep: int | None = None,
     ) -> "SegyWriter":
+        """The places of the numbers in the trace headers of the template.
+
+        Steps that are not given are found automatically."""
+        given = dict(iline=iline, xline=xline, offset=offset, istep=istep, xstep=xstep, ostep=ostep)
         if iline is None or xline is None:
             self._config.keylocs_value = None
-        elif offset is None:
-            self._config.keylocs_value = [int(iline), int(xline), int(istep), int(xstep)]
         else:
-            self._config.keylocs_value = [
-                int(iline),
-                int(xline),
-                int(offset),
-                int(istep),
-                int(xstep),
-                int(ostep),
-            ]
+            self._config.keylocs_value = {k: int(v) for k, v in given.items() if v is not None}
         return self
 
     def origin(
@@ -795,29 +790,11 @@ def _open_template_segy(config: _WriterConfig) -> Any:
     if config.as2d:
         return segy
 
-    if config.keylocs_value is None:
-        keylocs = utils.guess(segy)
-        iline, xline, offset, istep, xstep, ostep, xloc, yloc, guessed_is4d = keylocs
-        ndim = 4 if (config.is4d if config.is4d is not None else guessed_is4d) else 3
-    elif len(config.keylocs_value) == 4:
-        if config.is4d:
-            segy.close()
-            raise ValueError("4D template selection requires offset key location in keylocs()")
-        iline, xline, istep, xstep = config.keylocs_value
-        offset, ostep, xloc, yloc, ndim = 37, 1, 181, 185, 3
-    elif len(config.keylocs_value) == 6:
-        iline, xline, offset, istep, xstep, ostep = config.keylocs_value
-        xloc, yloc = 181, 185
-        ndim = 4 if config.is4d is not False else 3
-    else:
+    try:
+        geometry.scan(segy, config.keylocs_value, ndim=None if config.is4d is None else 4 if config.is4d else 3)
+    except Exception:
         segy.close()
-        raise ValueError("keylocs must contain 4 or 6 values")
-
-    segy.setLocations(int(iline), int(xline), int(offset))
-    segy.setSteps(int(istep), int(xstep), int(ostep))
-    segy.setXYLocations(int(xloc), int(yloc))
-    segy.set_segy_type(int(ndim))
-    segy.scan()
+        raise
     return segy
 
 

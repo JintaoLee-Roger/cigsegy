@@ -97,7 +97,7 @@ def _add_meta(subparsers: argparse._SubParsersAction) -> None:
         description="Scan SEG-Y geometry metadata.",
         epilog="""Examples:
   cigsegy meta input.sgy
-  cigsegy meta gather.sgy
+  cigsegy meta gather.sgy --is4d
   cigsegy meta input.sgy --iline 189 --xline 193
   cigsegy meta input.sgy --iline 189 --xline 193 --output meta.txt
 """,
@@ -140,7 +140,7 @@ def _add_fromfile(subparsers: argparse._SubParsersAction) -> None:
         description="Read a 3D or 4D SEG-Y volume into a NumPy .npy file.",
         epilog="""Examples:
   cigsegy fromfile input.sgy volume.npy
-  cigsegy fromfile gather.sgy gathers.npy
+  cigsegy fromfile gather.sgy gathers.npy --is4d
   cigsegy fromfile input.sgy volume.npy --iline 189 --xline 193
 """,
         formatter_class=_Formatter,
@@ -182,7 +182,7 @@ def _add_to_npy(subparsers: argparse._SubParsersAction) -> None:
         description="Write SEG-Y samples to a NumPy .npy file without loading the whole volume into memory.",
         epilog="""Examples:
   cigsegy to-npy input.sgy volume.npy
-  cigsegy to-npy gather.sgy gathers.npy
+  cigsegy to-npy gather.sgy gathers.npy --is4d
   cigsegy to-npy input.sgy volume.npy --iline 189 --xline 193
   cigsegy to-npy input.sgy traces.npy --as2d
 """,

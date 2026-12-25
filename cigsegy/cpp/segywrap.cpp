@@ -16,6 +16,7 @@
 namespace py = pybind11;
 using npfloat = py::array_t<float, py::array::c_style | py::array::forcecast>;
 using npint32 = py::array_t<int32_t, py::array::c_style | py::array::forcecast>;
+using npint64 = py::array_t<int64_t, py::array::c_style | py::array::forcecast>;
 using npuchar = py::array_t<uchar, py::array::c_style | py::array::forcecast>;
 
 namespace segy {
@@ -168,6 +169,7 @@ private:
   template <typename Func> void run_io_without_gil(Func &&func) {
     py::gil_scoped_release release;
     std::lock_guard<std::mutex> lock(m_io_mutex);
+    check_open();
     func();
   }
 
@@ -246,8 +248,11 @@ public:
     const float *ptr = src.data();
     std::vector<size_t> shape(src.shape(), src.shape() + src.ndim());
     auto sta = convert_to_vector(start);
-    SegyRW::create_by_sharing_header(segy_name, ptr, shape, sta, is2d, textual,
-                                     strict, start_time_from_zero, dt_new);
+    run_io_without_gil([&]() {
+      SegyRW::create_by_sharing_header(segy_name, ptr, shape, sta, is2d,
+                                       textual, strict, start_time_from_zero,
+                                       dt_new);
+    });
   }
 
   void create_by_sharing_header(
@@ -257,9 +262,36 @@ public:
       bool start_time_from_zero = false, size_t dt_new = 0) {
     auto sha = convert_to_vector(shape);
     auto sta = convert_to_vector(start);
-    SegyRW::create_by_sharing_header(segy_name, src_file, sha, sta, is2d,
-                                     textual, strict, start_time_from_zero,
-                                     dt_new);
+    run_io_without_gil([&]() {
+      SegyRW::create_by_sharing_header(segy_name, src_file, sha, sta, is2d,
+                                       textual, strict, start_time_from_zero,
+                                       dt_new);
+    });
+  }
+
+  void tofile(const std::string &binary_out_name, bool is2d, uint64_t offset) {
+    run_io_without_gil(
+        [&]() { SegyRW::tofile(binary_out_name, is2d, offset); });
+  }
+
+  void cut(const std::string &outname, const std::vector<size_t> &ranges,
+           bool is2d, const std::string &textual) {
+    run_io_without_gil([&]() { SegyRW::cut(outname, ranges, is2d, textual); });
+  }
+
+  npint32 find_traces(const npint64 &ii, const npint64 &ix,
+                      const py::object &io) {
+    npint64 iio = io.is_none() ? npint64() : io.cast<npint64>();
+    if (ii.size() != ix.size() || (!io.is_none() && iio.size() != ii.size())) {
+      throw std::runtime_error("the indices must have the same size.");
+    }
+    py::array_t<int32_t> out(ii.size());
+    int32_t *ptr = out.mutable_data();
+    const int64_t *pi = ii.data(), *px = ix.data();
+    const int64_t *po = io.is_none() ? nullptr : iio.data();
+    size_t n = ii.size();
+    run_io_without_gil([&]() { SegyRW::find_traces(ptr, pi, px, po, n); });
+    return out;
   }
 
   npfloat itrace(size_t n) {
@@ -304,7 +336,35 @@ public:
     return data;
   }
 
+  std::string textual_header(char coding) {
+    check_open();
+    return SegyRW::textual_header(coding);
+  }
+  int bkeyi2(size_t loc) { return SegyRW::bkeyi2(check_binary(loc, 2)); }
+  int bkeyi4(size_t loc) { return SegyRW::bkeyi4(check_binary(loc, 4)); }
+  int keyi2(size_t n, size_t loc) {
+    check_trace(n, loc);
+    return SegyRW::keyi2(n, loc);
+  }
+  int keyi4(size_t n, size_t loc) {
+    check_trace(n, loc);
+    return SegyRW::keyi4(n, loc);
+  }
+  size_t check_binary(size_t loc, size_t size) const {
+    check_open();
+    if (loc < 1 || loc + size - 1 > kBinaryHeaderSize) {
+      throw std::out_of_range("Location out of bound: " + std::to_string(loc));
+    }
+    return loc;
+  }
+  int iline(size_t n) { return keyi4(n, m_keys.iline); }
+  int xline(size_t n) { return keyi4(n, m_keys.xline); }
+  int offset(size_t n) { return keyi4(n, m_keys.offset); }
+  int coordx(size_t n) { return keyi4(n, m_keys.xloc); }
+  int coordy(size_t n) { return keyi4(n, m_keys.yloc); }
+
   npuchar get_binary_header() {
+    check_open();
     py::array_t<uchar> out(segy::kBinaryHeaderSize);
     uchar *ptr = out.mutable_data();
     SegyRW::get_binary_header(ptr);
@@ -312,9 +372,7 @@ public:
   }
 
   npuchar get_trace_header(size_t n) {
-    if (n > ntrace()) {
-      throw std::out_of_range("Index out of bound." + std::to_string(n));
-    }
+    check_trace(n);
 
     py::array_t<uchar> out(segy::kTraceHeaderSize);
     uchar *ptr = out.mutable_data();
@@ -383,7 +441,7 @@ public:
     }
 
     const float *ptr = data.data();
-    SegyRW::write_itrace(ptr, n);
+    run_io_without_gil([&]() { SegyRW::write_itrace(ptr, n); });
   }
 
   void write_traces(const npfloat &data, size_t beg, size_t end, size_t tbeg,
@@ -396,7 +454,8 @@ public:
     }
 
     const float *ptr = data.data();
-    SegyRW::write_traces(ptr, beg, end, tbeg, tend);
+    run_io_without_gil(
+        [&]() { SegyRW::write_traces(ptr, beg, end, tbeg, tend); });
   }
 
   void write_traces(const npfloat &data, const npint32 &indices, size_t tbeg,
@@ -413,7 +472,8 @@ public:
 
     const float *ptr = data.data();
     const int32_t *idx = indices.data();
-    SegyRW::write_traces(ptr, idx, indices.shape()[0], tbeg, tend);
+    size_t n = indices.shape()[0];
+    run_io_without_gil([&]() { SegyRW::write_traces(ptr, idx, n, tbeg, tend); });
   }
 
   void write(const npfloat &data) {
@@ -430,7 +490,7 @@ public:
     }
 
     const float *ptr = data.data();
-    SegyRW::write(ptr);
+    run_io_without_gil([&]() { SegyRW::write(ptr); });
   }
 
   void write3d(const npfloat &data, size_t ib, size_t ie, size_t xb, size_t xe,
@@ -447,7 +507,8 @@ public:
     }
 
     const float *ptr = data.data();
-    SegyRW::write3d(ptr, ib, ie, xb, xe, tb, te);
+    run_io_without_gil(
+        [&]() { SegyRW::write3d(ptr, ib, ie, xb, xe, tb, te); });
   }
 
   void write4d(const npfloat &data, size_t ib, size_t ie, size_t xb, size_t xe,
@@ -465,7 +526,8 @@ public:
     }
 
     const float *ptr = data.data();
-    SegyRW::write4d(ptr, ib, ie, xb, xe, ob, oe, tb, te);
+    run_io_without_gil(
+        [&]() { SegyRW::write4d(ptr, ib, ie, xb, xe, ob, oe, tb, te); });
   }
 
   std::map<std::string, int> get_keylocs() const {
@@ -512,7 +574,7 @@ public:
       std::fill(ptr, ptr + out.size(), -1);
       for (auto &linfo : m_iinfos) {
         ptr[0] = linfo.line;
-        if (!(linfo.count == 0 && linfo.idx.size() == 0)) {
+        if (!linfo.missing()) {
           ptr[1] = linfo.lstart;
           ptr[2] = linfo.lend;
           ptr[3] = linfo.itstart;
@@ -526,40 +588,27 @@ public:
       int *ptr = out.mutable_data();
       std::fill(ptr, ptr + out.size(), -1);
 
-      for (auto &linfo : m_iinfos) {
-        size_t xs = (linfo.lstart - m_meta.start_xline) / m_keys.xstep;
-        size_t xe = (linfo.lend - m_meta.start_xline) / m_keys.xstep;
-
-        if (xs > 0) {
-          for (size_t ix = 0; ix < xs; ix++) {
-            ptr[0] = linfo.line;
-            ptr[1] = linfo.lstart + ix * m_keys.xstep;
-            ptr += 6;
-          }
-        }
-
-        for (auto &xinfo : linfo.xinfos) {
+      for (size_t ii = 0; ii < m_meta.ni; ii++) {
+        auto &linfo = m_iinfos[ii];
+        for (size_t ix = 0; ix < m_meta.nx; ix++, ptr += 6) {
           ptr[0] = linfo.line;
-          ptr[1] = xinfo.line;
-          if (!(xinfo.count == 0 && xinfo.idx.size() == 0)) {
-            ptr[2] = xinfo.lstart;
-            ptr[3] = xinfo.lend;
-            ptr[4] = xinfo.itstart;
-            ptr[5] = xinfo.itend;
-          }
-          ptr += 6;
+          ptr[1] = m_meta.start_xline + (int64_t)ix * m_keys.xstep;
         }
-
-        if (xe < m_meta.nx) {
-          for (size_t ix = xe; ix < m_meta.nx; ix++) {
-            ptr[0] = linfo.line;
-            ptr[1] = linfo.lend + ix * m_keys.xstep;
-            ptr += 6;
+        if (linfo.missing()) {
+          continue;
+        }
+        int *line = ptr - m_meta.nx * 6;
+        size_t first = xl2ix(linfo.lstart);
+        for (size_t ix = 0; ix < linfo.xinfos.size(); ix++) {
+          auto &xinfo = linfo.xinfos[ix];
+          if (!xinfo.missing()) {
+            int *p = line + (first + ix) * 6;
+            p[2] = xinfo.lstart;
+            p[3] = xinfo.lend;
+            p[4] = xinfo.itstart;
+            p[5] = xinfo.itend;
           }
         }
-      }
-      if ((ptr - out.mutable_data()) != out.size()) {
-        std::runtime_error("Error when get lineinfo");
       }
     }
     return out;
@@ -732,6 +781,9 @@ PYBIND11_MODULE(_CXX_SEGY, m) {
       .def("get_metainfo", &Pysegy::get_metainfo)
       .def("get_lineInfo", &Pysegy::get_lineInfo)
 
+      .def("find_traces", &Pysegy::find_traces, py::arg("ii"), py::arg("ix"),
+           py::arg("io") = py::none())
+
       // read
       .def("set_segy_type", &Pysegy::set_segy_type, py::arg("ndim"))
       .def("scan", &Pysegy::scan)
@@ -803,6 +855,7 @@ PYBIND11_MODULE(_CXX_SEGY, m) {
       .def_property_readonly("ndim", &Pysegy::ndim)
       .def_property_readonly("shape", &Pysegy::shape)
       .def_property_readonly("is_scanned", &Pysegy::is_scanned)
+      .def_property_readonly("nmisfit", &Pysegy::nmisfit)
 
       ;
 

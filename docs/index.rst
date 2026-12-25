@@ -81,11 +81,21 @@ For a regular post-stack volume, read the samples into a plain NumPy array:
    data = cigsegy.fromfile("input.sgy")
 
 The returned array is usually shaped as ``(n_inline, n_crossline, n_sample)``.
-For prestack data:
+Pre-stack data is seldom regular, so you choose the traces by their headers:
 
 .. code-block:: python
 
-   gathers = cigsegy.fromfile("gather.sgy")
+   d = cigsegy.SegyNP("gather.sgy", ndim=2)
+   h = d.headers("shot", "offset")
+   shot = d[h["shot"] == 501]
+
+   gathers = cigsegy.fromfile("gather.sgy", is4d=True)  # if it is regular
+
+``cigsegy.inspect`` tells what a file is and how to open it:
+
+.. code-block:: python
+
+   print(cigsegy.inspect("input.sgy"))
 
 If the inferred geometry is not what you expect, provide the fields you know:
 

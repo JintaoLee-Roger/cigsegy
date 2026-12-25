@@ -17,6 +17,8 @@ High-Level Classes
 Factory Functions
 =================
 
+.. autofunction:: cigsegy.inspect
+
 .. autofunction:: cigsegy.textual_header
 
 .. autofunction:: cigsegy.metaInfo

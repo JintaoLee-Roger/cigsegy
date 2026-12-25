@@ -75,11 +75,21 @@ into a NumPy array.
    data = cigsegy.fromfile("input.sgy")
    print(data.shape)  # (n_inline, n_xline, n_sample)
 
-For 4D/pre-stack data, try the same automatic path first:
+Pre-stack data is seldom regular, so you choose the traces by their headers:
 
 .. code-block:: python
 
-   gathers = cigsegy.fromfile("gather.sgy")
+   d = cigsegy.SegyNP("gather.sgy", ndim=2)
+   h = d.headers("shot", "offset")
+   shot = d[h["shot"] == 501]
+
+   gathers = cigsegy.fromfile("gather.sgy", is4d=True)  # if it is regular
+
+``cigsegy.inspect`` tells what a file is and how to open it:
+
+.. code-block:: python
+
+   print(cigsegy.inspect("input.sgy"))
 
 If the inferred geometry is not what you expect, pass the known fields:
 

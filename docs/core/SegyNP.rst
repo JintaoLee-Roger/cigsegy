@@ -23,25 +23,31 @@ For a regular 3D post-stack volume:
    print(vol.shape)  # (n_inline, n_xline, n_sample)
    print(vol.ndim)
 
-``SegyNP`` tries to infer geometry automatically.  If the inferred geometry is
-wrong or ambiguous, pass explicit key locations:
+``SegyNP`` finds the inline and crossline numbers of a post-stack volume by
+itself.  To see what it finds, or why it finds nothing:
 
 .. code-block:: python
 
-   vol = cigsegy.SegyNP("poststack.sgy", keylocs=[189, 193])
+   print(cigsegy.inspect("poststack.sgy"))
 
-For 4D/prestack data, try automatic inference first:
+If the numbers are at other places, pass them:
 
 .. code-block:: python
 
-   gathers = cigsegy.SegyNP("prestack.sgy")
+   vol = cigsegy.SegyNP("poststack.sgy", keylocs=dict(iline=9, xline=21))
+
+What you give is followed, or it is an error.  Only if you give nothing, a file
+that is no post-stack volume is opened as single traces, with a warning that
+tells why.
+
+Pre-stack data is opened as single traces, too, see :doc:`pre`.  Ask for a
+regular grid with ``ndim``:
+
+.. code-block:: python
+
+   traces = cigsegy.SegyNP("prestack.sgy")  # (n_trace, n_sample)
+   gathers = cigsegy.SegyNP("prestack.sgy", ndim=4)
    print(gathers.shape)  # (n_inline, n_xline, n_offset, n_sample)
-
-If needed, provide inline, crossline, and offset byte locations:
-
-.. code-block:: python
-
-   gathers = cigsegy.SegyNP("prestack.sgy", keylocs=[189, 193, 37])
 
 Use ``ndim=2`` when the file should be treated as file-order traces by samples:
 
@@ -56,9 +62,11 @@ Choose a View Mode
 
 ``SegyNP`` can open a file in several ways:
 
-- default scan mode: scan regular 3D/4D geometry and expose logical axes;
+- default: a post-stack volume with its logical axes, other files as traces;
 - ``ndim=2``: expose the file as ``(n_trace, n_sample)``;
-- ``as_unsorted=True``: build a map for unsorted geometry;
+- ``ndim=3`` or ``ndim=4``: a regular grid, or an error;
+- ``as_unsorted=True``: a volume whose traces are in any order;
+- ``keys=...``: your own position of each trace;
 - ``shape_hint=(...)``: skip geometry scanning when the regular shape is known.
 
 Examples:
@@ -69,6 +77,7 @@ Examples:
    traces = cigsegy.SegyNP("line.sgy", ndim=2)
    lazy = cigsegy.SegyNP("regular.sgy", shape_hint=(589, 762, 1001))
 
+   unsorted = cigsegy.SegyNP("unsorted.sgy", as_unsorted=True)
    unsorted = cigsegy.SegyNP(
        "unsorted.sgy",
        keylocs={"iline": 189, "xline": 193},
@@ -90,6 +99,10 @@ Use NumPy-style indexing:
    xline = vol[:, 200, :]
    time_slice = vol[:, :, 300]
    cube = vol[100:160, 200:260, 300:900]
+
+A time slice needs one sample of each trace, so nearly the whole file is read
+from the disk for it.  Several slices take as long as one: read them together,
+such as ``vol[:, :, 300:310]``.
 
 For 2D trace views:
 
@@ -147,6 +160,14 @@ Read binary and trace header values:
    ns = vol.bkeyi2(21)
    iline0 = vol.keyi4(0, 189)
 
+Read numbers of all traces, by name or by byte.  With them you choose traces
+yourself:
+
+.. code-block:: python
+
+   h = traces.headers("shot", "offset", 197)
+   shot = traces[h["shot"] == 501]
+
 Convenience header arrays are available for common trace keys:
 
 .. code-block:: python
@@ -180,6 +201,10 @@ and crossline numbers from the trace headers:
    xy = vol.ix_to_xy([[1024, 2300]], zero_origin=False)
    ix = vol.xy_to_ix(xy, zero_origin=False)
 
+``x/y`` are the numbers as they are in the trace headers, without the scalar at
+byte 71 (``vol.metainfo["scalar"]``).  If the headers have no coordinates, both
+functions raise an error.
+
 The two directions are fitted separately from survey control points:
 
 - ``ix_to_xy`` fits an inline/crossline-to-``x/y`` affine transform;
@@ -200,11 +225,12 @@ For unsorted files or custom trace mapping, create or update a geometry map:
    vol = cigsegy.SegyNP("unsorted.sgy", keylocs=[189, 193], as_unsorted=True)
    trace_indices = vol.map_to_indices([[10, 20], [11, 20]])
 
-You can also provide a geometry array yourself:
+You can also give the position of each trace yourself, as an array of
+``(n_trace, 2)`` numbers for a volume or ``(n_trace, 3)`` for a 4D grid:
 
 .. code-block:: python
 
-   vol.update_geometry(geom)
+   vol = cigsegy.SegyNP("input.sgy", keys=keys)
 
 
 Plotting and Arbitrary Lines
