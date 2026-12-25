@@ -52,7 +52,9 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           pip install uv
-          uv run --no-project --python 3.14 --with wheelhouse/*cp314*.whl python -c "$CHECK"
+          wheel=$(ls "$PWD"/wheelhouse/*cp314*.whl)
+          cd "$RUNNER_TEMP"  # not beside the sources, which would be imported instead
+          uv run --no-project --python 3.14 --with "$wheel" python -c "$CHECK"
       - uses: actions/upload-artifact@v7
         with:
           name: wheels-${{ matrix.os }}
