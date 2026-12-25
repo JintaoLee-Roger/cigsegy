@@ -1,0 +1,88 @@
+# Builds the packages for Windows, macOS and Linux. Nothing is uploaded to PyPI: download the
+# artifact "cigsegy-packages" of a run, then `twine upload` its files.
+name: Packages
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+    branches: [main, dev]
+    paths: ["cigsegy/**", "setup.py", "pyproject.toml", "MANIFEST.in", "VERSION.txt", ".github/workflows/wheels.yml"]
+
+permissions:
+  contents: read
+
+env:
+  # write a small file, read it again, and compare: inside every package, on every system
+  CHECK: >-
+    import numpy as np, cigsegy;
+    a = np.random.rand(5, 7, 90).astype('f4');
+    cigsegy.create('check.sgy', a, format=5);
+    d = cigsegy.SegyNP('check.sgy');
+    assert d.shape == a.shape and np.array_equal(d[:], a) and np.array_equal(d[:, :, 8], a[:, :, 8]);
+    cigsegy.create('ibm.sgy', a, format=1);
+    assert np.allclose(cigsegy.fromfile('ibm.sgy'), a, atol=1e-6);
+    print('ok', cigsegy.__file__)
+
+jobs:
+  wheels:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux (x86-64), Windows, macOS on Intel, macOS on Apple silicon
+        os: [ubuntu-latest, windows-latest, macos-15-intel, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install cibuildwheel==4.4.0
+      - run: python -m cibuildwheel --output-dir wheelhouse
+        env:
+          CIBW_BUILD: "cp3{9,10,11,12,13,14}-*"
+          CIBW_SKIP: "*-musllinux_* *-manylinux_i686 *-win32"
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux2014  # also runs on the old systems of clusters
+          CIBW_ENVIRONMENT: PIP_ONLY_BINARY=numpy
+          CIBW_TEST_COMMAND: python -c "${{ env.CHECK }}"
+          CIBW_TEST_SKIP: "cp314-manylinux_x86_64"  # no numpy for a system that old: checked below
+      - if: runner.os == 'Linux'
+        run: |
+          pip install uv
+          uv run --no-project --python 3.14 --with wheelhouse/*cp314*.whl python -c "$CHECK"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-${{ matrix.os }}
+          path: wheelhouse/*.whl
+
+  source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: |
+          pip install build
+          python -m build --sdist
+          pip install dist/*.tar.gz
+          cd "$RUNNER_TEMP" && python -c "$CHECK"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-source
+          path: dist/*.tar.gz
+
+  packages:
+    needs: [wheels, source]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/upload-artifact/merge@v7
+        with:
+          name: cigsegy-packages
+          pattern: wheels-*
+          delete-merged: true
